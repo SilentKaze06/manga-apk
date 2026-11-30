@@ -95,6 +95,26 @@ def _atomic_json_write(path: Path, value: dict) -> None:
         raise
 
 
+def _commit_data_volume_if_modal(path: Path) -> None:
+    """Commit the Modal persistent volume when path is under /data and modal is active."""
+    try:
+        from pathlib import PurePosixPath
+        target = PurePosixPath(str(path).replace("\\", "/"))
+    except Exception:
+        return
+    data_root = PurePosixPath("/data")
+    if target != data_root and data_root not in target.parents:
+        return
+    try:
+        import modal
+        if modal.is_local():
+            return
+        vol = modal.Volume.from_name("manga-pdf-storage")
+        vol.commit()
+    except Exception as exc:
+        logger.warning("Modal volume commit ogohlantirishi: %s", exc)
+
+
 def _partition_into_columns(blocks: list[dict], page_width: float) -> Optional[list[list[dict]]]:
     """Partitions blocks into 2 or 3 distinct vertical columns if a clear vertical gap separates them."""
     if len(blocks) < 4:
@@ -722,7 +742,19 @@ def translate_pdf_file(
             if actual_completed > completed_pages:
                 completed_pages = actual_completed
             cur_completed = completed_pages
+            if cur_completed > 0 and cur_completed % 10 == 0:
+                _commit_data_volume_if_modal(page_cache_path)
         progress_callback(cur_completed, total_pages)
+
+        # After each page finishes, clean up unreferenced memory and CUDA cache
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
         return page_result
 
     pages_to_process = [i for i in range(total_pages) if str(i) not in cached_pages]
@@ -833,7 +865,7 @@ class PdfJobManager:
             self._last_cleanup = time.monotonic()
             expired = [
                 job_id for job_id, job in self._jobs.items()
-                if job.get("status") in {"completed", "failed", "canceled"}
+                if job.get("status") in {"completed", "failed", "canceled", "queued", "processing"}
                 and now - float(job.get("updated_at", now)) > self._retention_seconds
             ]
             for job_id in expired:
@@ -981,6 +1013,8 @@ class PdfJobManager:
             if discard_submitted or changes.get("status") in {"completed", "failed", "canceled"}:
                 self._submitted_jobs.discard(job_id)
         self._write_metadata(job_id)
+        if changes.get("status") in {"completed", "failed", "canceled"}:
+            _commit_data_volume_if_modal(self._job_dir(job_id))
 
     def _run_job(self, job_id: str) -> None:
         try:
@@ -1179,6 +1213,7 @@ class PdfJobManager:
             updated_cache_path.unlink(missing_ok=True)
 
         self._update(job_id, message="Tuzatişlar PDFga saqlandi.")
+        _commit_data_volume_if_modal(self._job_dir(job_id))
         return self.public_job(job_id)
 
     def list_jobs(self, limit: int = 20) -> list[dict]:
@@ -1220,6 +1255,7 @@ class PdfJobManager:
             if job.get("status") == "queued":
                 self._events.setdefault(job_id, threading.Event()).set()
                 job.update(status="canceled", message="Vazifa bekor qilindi.", updated_at=time.time())
+                _commit_data_volume_if_modal(self._job_dir(job_id))
             elif job.get("status") == "processing":
                 self._events.setdefault(job_id, threading.Event()).set()
                 job.update(message="Töxtatiş söraldi; joriy bet tugagaç töxtaydi.", updated_at=time.time())

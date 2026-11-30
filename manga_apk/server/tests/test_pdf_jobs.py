@@ -485,7 +485,7 @@ class PdfJobPipelineTests(unittest.TestCase):
         finally:
             document.close()
 
-    def test_cleaned_comic_overflow_keeps_original_artwork_and_full_transcript(self):
+    def test_cleaned_comic_overflow_uses_cleaned_page_and_full_transcript(self):
         source_path = self.root / "source-art.pdf"
         output_path = self.root / "preserved.pdf"
         with pymupdf.open() as source:
@@ -499,7 +499,9 @@ class PdfJobPipelineTests(unittest.TestCase):
             "blocks": [{"original": "source", "translated": text, "bbox": [20, 20, 70, 50], "cleaned": True}],
         }], False)
         with pymupdf.open(output_path) as result:
-            self.assertEqual(result[0].get_pixmap().pixel(30, 30), (0, 0, 0))
+            # The Stage 2.3 path inserts the complete cleaned page, so its white
+            # background is authoritative even where the source PDF had black art.
+            self.assertEqual(result[0].get_pixmap().pixel(30, 30), (255, 255, 255))
             transcript = " ".join(page.get_text() for page in result)
             self.assertEqual(transcript.count("Overflow"), text.count("Overflow"))
 
@@ -518,7 +520,8 @@ class PdfJobPipelineTests(unittest.TestCase):
             self.assertEqual(result.page_count, 1)
             self.assertIn("Salom dunyo", result[0].get_text())
             pixels = result[0].get_pixmap()
-            self.assertEqual(pixels.pixel(150, 250), (0, 0, 0))
+            # The cleaned RGB page is inserted once as the full-page background.
+            self.assertEqual(pixels.pixel(150, 250), (255, 255, 255))
             self.assertEqual(pixels.pixel(25, 25), (255, 255, 255))
 
     def test_translation_routes_use_timeouts_and_html_fallback(self):

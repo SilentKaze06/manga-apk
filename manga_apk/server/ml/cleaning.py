@@ -108,8 +108,35 @@ def _run_lama_aligned_crop(
 
     in_mask_u8 = (in_mask > 0).astype(np.uint8) * 255
     lock = _shared_simple_lama_infer_lock or _fallback_lama_infer_lock
-    with lock:
-        inp_pil = lama(Image.fromarray(in_rgb), Image.fromarray(in_mask_u8))
+    inp_pil = None
+    try:
+        with lock:
+            inp_pil = lama(Image.fromarray(in_rgb), Image.fromarray(in_mask_u8))
+    except Exception as exc:
+        err_str = str(exc).lower()
+        is_oom = (
+            (hasattr(torch, "cuda") and isinstance(exc, getattr(torch.cuda, "OutOfMemoryError", ())))
+            or "out of memory" in err_str
+            or "cuda oom" in err_str
+        )
+        if is_oom:
+            import gc
+            logger.warning("CUDA OOM in _run_lama_aligned_crop; running gc.collect() and empty_cache(), retrying once: %s", exc)
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            try:
+                with lock:
+                    inp_pil = lama(Image.fromarray(in_rgb), Image.fromarray(in_mask_u8))
+            except Exception as retry_exc:
+                logger.warning("Manga-LaMa crop inpainting retry failed after OOM: %s", retry_exc)
+                return None
+        else:
+            raise
+
+    if inp_pil is None:
+        return None
+
     out_rgb = np.array(inp_pil.convert("RGB"))
     if out_rgb.shape[:2] != in_rgb.shape[:2]:
         out_rgb = cv2.resize(out_rgb, (in_rgb.shape[1], in_rgb.shape[0]), interpolation=cv2.INTER_LANCZOS4)
@@ -217,6 +244,16 @@ def clean_block_with_mask(
         char_mask = generate_ink_stroke_mask(gray, [tx1, ty1, tx2, ty2], pad=2)
 
     if not np.any(char_mask > 0):
+        cat = str(block.get("category", "")).lower()
+        lbl = str(block.get("label", "")).lower()
+        if cat in ("speech_bubble", "narration", "text_bubble", "bubble") or lbl in ("text_bubble", "bubble"):
+            crop_rgb = page_rgb[ty1:ty2, tx1:tx2]
+            if crop_rgb.size > 0:
+                med_color = np.round(np.median(crop_rgb, axis=(0, 1))).astype(np.uint8)
+                page_rgb[ty1:ty2, tx1:tx2] = med_color
+                applied = np.zeros((h, w), dtype=np.uint8)
+                applied[ty1:ty2, tx1:tx2] = 255
+                return page_rgb, applied, "fast_solid_fill"
         return page_rgb, np.zeros((h, w), dtype=np.uint8), "empty_mask"
 
     k_sz = max(3, int(dilate_px) | 1)
@@ -273,6 +310,7 @@ def clean_block_with_mask(
             inpainted_crop = None
 
     if inpainted_crop is None:
+        logger.warning("Manga-LaMa unavailable or failed; falling back to cv2.inpaint(TELEA) for crop [%d, %d, %d, %d]", cx1, cy1, cx2, cy2)
         inpainted_crop = cv2.inpaint(crop_rgb, crop_dilated, inpaintRadius=3, flags=cv2.INPAINT_TELEA)
         path_used = "telea_fallback"
     else:

@@ -1,4 +1,4 @@
-# Build version: 2026-11-26-v90-modal-t4-ctd-qwen35-9b
+# Build version: 2026-11-30-v96-modal-a10g-rtdetr-ctd-qwen35-9b
 import os
 import sys
 from pathlib import Path
@@ -7,6 +7,12 @@ import modal
 SERVER_DIR = Path(__file__).resolve().parent
 
 app = modal.App("manga-translator")
+
+# Default GPU: A10G (24 GB VRAM) for ample headroom with Qwen3.5-9B, RT-DETR-v2, CTD, and Manga-LaMa.
+# Can be overridden via MODAL_GPU (e.g. A100, L4, or T4).
+DEFAULT_MODAL_GPU = os.environ.get("MODAL_GPU", "A10G")
+DEFAULT_MODAL_CPU = float(os.environ.get("MODAL_CPU", "8.0"))
+DEFAULT_MODAL_MEMORY = int(os.environ.get("MODAL_MEMORY", "32768"))
 
 # Persistent cloud volume for PDFs and persistent job state
 volume = modal.Volume.from_name("manga-pdf-storage", create_if_missing=True)
@@ -205,7 +211,7 @@ image = (
         "MANGA_QWEN_MODEL_DIR": "/opt/models/qwen3_5_9b",
         "MANGA_QWEN_4BIT": "1",
         "MANGA_USE_HEAVY_MODELS": "true",
-        "MANGA_PDF_PAGE_WORKERS": "2",
+        "MANGA_PDF_PAGE_WORKERS": "1",
         "MANGA_PDF_JOB_DIR": "/data/pdf_jobs",
         "MANGA_PDF_ENABLED": "true",
         "MANGA_PDF_OCR_DPI": "220",
@@ -231,13 +237,13 @@ image = (
 
 @app.function(
     image=image,
-    gpu="T4",
-    cpu=4.0,
-    memory=16384,
+    gpu=DEFAULT_MODAL_GPU,
+    cpu=DEFAULT_MODAL_CPU,
+    memory=DEFAULT_MODAL_MEMORY,
     volumes={"/data": volume},
-    timeout=900,
-    scaledown_window=300,
-    max_containers=1,
+    timeout=1800,
+    scaledown_window=600,
+    max_containers=int(os.environ.get("MODAL_MAX_CONTAINERS", "2")),
     secrets=[modal.Secret.from_name("manga-translator-secrets")],
 )
 @modal.asgi_app()
@@ -284,7 +290,7 @@ def fastapi_app():
 
     os.environ.setdefault("MANGA_ALLOW_UNAUTHENTICATED", "false")
     os.environ.setdefault("MANGA_PDF_ENABLED", "true")
-    os.environ.setdefault("MANGA_PDF_PAGE_WORKERS", "2")
+    os.environ.setdefault("MANGA_PDF_PAGE_WORKERS", "1")
     os.environ.setdefault("MANGA_PDF_JOB_DIR", "/data/pdf_jobs")
     os.environ.setdefault("MANGA_ML_DIR", "/root/server/ml")
     os.environ.setdefault("MANGA_USE_HEAVY_MODELS", "true")
@@ -305,12 +311,12 @@ def fastapi_app():
 
 @app.function(
     image=image,
-    gpu="T4",
-    cpu=4.0,
-    memory=16384,
-    timeout=300,
+    gpu=DEFAULT_MODAL_GPU,
+    cpu=DEFAULT_MODAL_CPU,
+    memory=DEFAULT_MODAL_MEMORY,
+    timeout=600,
     scaledown_window=300,
-    max_containers=1,
+    max_containers=int(os.environ.get("MODAL_MAX_CONTAINERS", "2")),
 )
 def detect_only_remote(image_bytes: bytes) -> tuple[bytes, list[dict]]:
     """
@@ -358,12 +364,12 @@ def test_detect(image: str, out: str = "debug_detect.png"):
 
 @app.function(
     image=image,
-    gpu="T4",
-    cpu=4.0,
-    memory=16384,
-    timeout=300,
-    scaledown_window=300,
-    max_containers=1,
+    gpu=DEFAULT_MODAL_GPU,
+    cpu=DEFAULT_MODAL_CPU,
+    memory=DEFAULT_MODAL_MEMORY,
+    timeout=1800,
+    scaledown_window=600,
+    max_containers=int(os.environ.get("MODAL_MAX_CONTAINERS", "2")),
     volumes={"/data": volume},
     secrets=[modal.Secret.from_name("manga-translator-secrets")],
 )

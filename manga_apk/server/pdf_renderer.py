@@ -15,6 +15,14 @@ import numpy as np
 import cv2
 import pymupdf
 
+try:
+    from ml.typesetting import render_translated_dialogues
+except (ImportError, ValueError):
+    try:
+        from typesetting import render_translated_dialogues
+    except (ImportError, ValueError):
+        render_translated_dialogues = None
+
 logger = logging.getLogger("manga-server")
 
 class PdfJobError(Exception):
@@ -294,6 +302,65 @@ def _lines_fit_box(
     return True
 
 
+def _draw_comic_block_background(
+    page,
+    rect,
+    fill=None,
+    fill_polygon: Optional[Any] = None,
+    background_image: Optional[bytes] = None,
+    erase_rect: Optional[list] = None,
+    bubble_shape: Optional[str] = None,
+) -> None:
+    """Draw comic background patch, polyline/oval, or rectangle fill onto a PDF page."""
+    rect = pymupdf.Rect(rect)
+    rot = int(getattr(page, "rotation", 0)) % 360
+    dmat = page.derotation_matrix if rot else None
+    unrot_rect = rect * dmat if dmat is not None else rect
+
+    if background_image is not None:
+        page.insert_image(
+            unrot_rect,
+            stream=background_image,
+            rotate=rot,
+            keep_proportion=False,
+            overlay=True,
+        )
+    else:
+        used_poly_or_oval = False
+        if fill_polygon and isinstance(fill_polygon, (list, tuple)) and len(fill_polygon) >= 3:
+            unrot_poly = [pymupdf.Point(point[0], point[1]) * dmat for point in fill_polygon] if dmat is not None else [pymupdf.Point(point[0], point[1]) for point in fill_polygon]
+            page.draw_polyline(
+                unrot_poly,
+                color=None,
+                fill=fill or (1.0, 1.0, 1.0),
+                closePath=True,
+                overlay=True,
+            )
+            used_poly_or_oval = True
+        elif fill_polygon is True or bubble_shape == "ellipse":
+            page.draw_oval(
+                unrot_rect,
+                color=None,
+                fill=fill or (1.0, 1.0, 1.0),
+                overlay=True,
+            )
+            used_poly_or_oval = True
+
+        if erase_rect and fill is not None and not used_poly_or_oval:
+            try:
+                e_rect = pymupdf.Rect(erase_rect) & page.rect
+                if not e_rect.is_empty:
+                    e_target = (e_rect + (-3, -3, 3, 3)) & page.rect
+                    unrot_e_rect = e_target * dmat if dmat is not None else e_target
+                    page.draw_rect(unrot_e_rect, color=None, fill=fill, overlay=True)
+                else:
+                    page.draw_rect(unrot_rect, color=None, fill=fill, overlay=True)
+            except Exception:
+                page.draw_rect(unrot_rect, color=None, fill=fill, overlay=True)
+        elif not used_poly_or_oval and fill is not None:
+            page.draw_rect(unrot_rect, color=None, fill=fill, overlay=True)
+
+
 def _insert_fitted_text(
     page,
     rect,
@@ -306,6 +373,7 @@ def _insert_fitted_text(
     erase_rect: Optional[list] = None,
     text_color: Optional[tuple] = None,
     bubble_shape: Optional[str] = None,
+    skip_background: bool = False,
 ) -> bool:
     rect = pymupdf.Rect(rect)
     font_name, font_buffer, shaped_text = _get_font_and_shaped_text(text)
@@ -549,48 +617,16 @@ def _insert_fitted_text(
         return False
 
     # Erase original text / draw cleaned background patch ONLY after insertion is verified
-    if background_image is not None:
-        page.insert_image(
-            unrot_rect,
-            stream=background_image,
-            rotate=rot,
-            keep_proportion=False,
-            overlay=True,
+    if not skip_background:
+        _draw_comic_block_background(
+            page,
+            rect,
+            fill=fill,
+            fill_polygon=fill_polygon,
+            background_image=background_image,
+            erase_rect=erase_rect,
+            bubble_shape=bubble_shape,
         )
-    else:
-        used_poly_or_oval = False
-        if fill_polygon and isinstance(fill_polygon, (list, tuple)) and len(fill_polygon) >= 3:
-            unrot_poly = [pymupdf.Point(point[0], point[1]) * dmat for point in fill_polygon] if dmat is not None else [pymupdf.Point(point[0], point[1]) for point in fill_polygon]
-            page.draw_polyline(
-                unrot_poly,
-                color=None,
-                fill=fill or (1.0, 1.0, 1.0),
-                closePath=True,
-                overlay=True,
-            )
-            used_poly_or_oval = True
-        elif fill_polygon is True or bubble_shape == "ellipse":
-            page.draw_oval(
-                unrot_rect,
-                color=None,
-                fill=fill or (1.0, 1.0, 1.0),
-                overlay=True,
-            )
-            used_poly_or_oval = True
-
-        if erase_rect and fill is not None and not used_poly_or_oval:
-            try:
-                e_rect = pymupdf.Rect(erase_rect) & page.rect
-                if not e_rect.is_empty:
-                    e_target = (e_rect + (-3, -3, 3, 3)) & page.rect
-                    unrot_e_rect = e_target * dmat if dmat is not None else e_target
-                    page.draw_rect(unrot_e_rect, color=None, fill=fill, overlay=True)
-                else:
-                    page.draw_rect(unrot_rect, color=None, fill=fill, overlay=True)
-            except Exception:
-                page.draw_rect(unrot_rect, color=None, fill=fill, overlay=True)
-        elif not used_poly_or_oval and fill is not None:
-            page.draw_rect(unrot_rect, color=None, fill=fill, overlay=True)
 
     shape = page.new_shape()
     rem_final = shape.insert_textbox(
@@ -690,6 +726,7 @@ def _write_comic_pdf(
     transcript_pages = []
     job_dir = input_path.parent
     tmp_output_path = None
+    save_ok = False
     try:
         for page_index, page_data in enumerate(pages):
             if page_index >= source.page_count:
@@ -701,26 +738,150 @@ def _write_comic_pdf(
             cleaned_fname = page_data.get("cleaned_image_filename")
             cleaned_path = (job_dir / cleaned_fname) if cleaned_fname else None
 
-            if cleaned_path and cleaned_path.exists():
+            # Primary Comic Render Path (when cleaned_path exists and ml.typesetting.render_translated_dialogues is importable)
+            if cleaned_path and cleaned_path.exists() and render_translated_dialogues is not None:
+                from PIL import Image
+                cleaned_image = None
+                overflow = []
+                try:
+                    with Image.open(cleaned_path) as image:
+                        cleaned_image = image.convert("RGB")
+
+                    dialogues = []
+                    for block in page_blocks:
+                        trans_text = str(block.get("translated", "")).strip()
+                        orig_text = str(block.get("original", "")).strip()
+
+                        if not trans_text or not _has_renderable_content(trans_text):
+                            overflow.append(block)
+                            continue
+
+                        norm_trans = "".join(ch for ch in trans_text.casefold() if ch.isalnum())
+                        norm_orig = "".join(ch for ch in orig_text.casefold() if ch.isalnum())
+                        is_short_or_numeric = len(orig_text.split()) <= 2 or norm_orig.isdigit()
+                        is_block_cleaned = (block.get("cleaned") is True)
+                        if norm_orig and norm_orig == norm_trans and not is_block_cleaned and not is_short_or_numeric:
+                            overflow.append(block)
+                            continue
+
+                        # Prefer accurate text bbox over tail-inflated overlay_bbox for centering
+                        target_box = block.get("bbox") or block.get("overlay_bbox") or [0, 0, 0, 0]
+                        rect = pymupdf.Rect(target_box) & src_page.rect
+                        if rect.is_empty or rect.width < 5 or rect.height < 5:
+                            overflow.append(block)
+                            continue
+
+                        scale_x = cleaned_image.width / src_page.rect.width
+                        scale_y = cleaned_image.height / src_page.rect.height
+                        cx0 = round((rect.x0 - src_page.rect.x0) * scale_x)
+                        cy0 = round((rect.y0 - src_page.rect.y0) * scale_y)
+                        cx1 = round((rect.x1 - src_page.rect.x0) * scale_x)
+                        cy1 = round((rect.y1 - src_page.rect.y0) * scale_y)
+                        cx0 = max(0, min(cleaned_image.width - 1, cx0))
+                        cy0 = max(0, min(cleaned_image.height - 1, cy0))
+                        cx1 = max(cx0 + 1, min(cleaned_image.width, cx1))
+                        cy1 = max(cy0 + 1, min(cleaned_image.height, cy1))
+                        if cx1 - cx0 < 5 or cy1 - cy0 < 5:
+                            overflow.append(block)
+                            continue
+
+                        cat = str(block.get("category", "")).lower()
+                        b_shape = str(block.get("bubble_shape", "")).lower() or str(block.get("shape", "")).lower()
+                        dialogues.append({
+                            "translation": trans_text,
+                            "translated": trans_text,
+                            "translated_text": trans_text,
+                            "bbox": [cx0, cy0, cx1, cy1],
+                            "category": cat,
+                            "bubble_shape": b_shape,
+                            "is_sfx": block.get("is_sfx", False),
+                            "_source_block": block,
+                        })
+
+                    composited_img = render_translated_dialogues(cleaned_image, dialogues)
+                    comp_buffer = io.BytesIO()
+                    composited_img.save(comp_buffer, format="JPEG", quality=92)
+                    comp_bytes = comp_buffer.getvalue()
+
+                    new_page = translated.new_page(width=src_page.rect.width, height=src_page.rect.height)
+                    new_page.insert_image(new_page.rect, stream=comp_bytes)
+                    # Keep a non-visible text layer for selection/search and detect text
+                    # that still needs the transcript page when it cannot fit its bubble.
+                    for dialogue in dialogues:
+                        x0, y0, x1, y1 = dialogue["bbox"]
+                        text_rect = pymupdf.Rect(
+                            x0 / scale_x, y0 / scale_y,
+                            x1 / scale_x, y1 / scale_y,
+                        )
+                        remaining = new_page.insert_textbox(
+                            text_rect,
+                            dialogue["translation"],
+                            fontname="helv",
+                            fontsize=4,
+                            render_mode=3,
+                            overlay=True,
+                        )
+                        if remaining < 0:
+                            overflow.append(dialogue["_source_block"])
+                finally:
+                    if cleaned_image is not None:
+                        try:
+                            cleaned_image.close()
+                        except Exception:
+                            pass
+
+                if include_source:
+                    transcript_pages.append((page_index + 1, page_blocks))
+                elif overflow:
+                    valid_ov = [b for b in overflow if _has_renderable_content(str(b.get("translated", "")))]
+                    if valid_ov:
+                        transcript_pages.append((page_index + 1, valid_ov))
+
+            # Strict 2-Pass Fallback (when cleaned_path is missing or render_translated_dialogues is unavailable)
+            else:
                 from PIL import Image
                 translated.insert_pdf(source, from_page=page_index, to_page=page_index)
                 page = translated[-1]
                 cleaned_image = None
+                if cleaned_path and cleaned_path.exists():
+                    try:
+                        with Image.open(cleaned_path) as img:
+                            cleaned_image = img.convert("RGB")
+                    except Exception:
+                        cleaned_image = None
+
+                overflow = []
+                renderable_blocks = []
+
                 try:
-                    with Image.open(cleaned_path) as image:
-                        cleaned_image = image.convert("RGB")
-                    overflow = []
                     for block in page_blocks:
-                        target_box = block.get("overlay_bbox") or block.get("bbox", [0, 0, 0, 0])
+                        trans_text = str(block.get("translated", "")).strip()
+                        orig_text = str(block.get("original", "")).strip()
+                        if not trans_text or not _has_renderable_content(trans_text):
+                            overflow.append(block)
+                            continue
+
+                        norm_trans = "".join(ch for ch in trans_text.casefold() if ch.isalnum())
+                        norm_orig = "".join(ch for ch in orig_text.casefold() if ch.isalnum())
+                        is_short_or_numeric = len(orig_text.split()) <= 2 or norm_orig.isdigit()
+                        is_block_cleaned = (block.get("cleaned") is True)
+                        if norm_orig and norm_orig == norm_trans and not is_block_cleaned and not is_short_or_numeric:
+                            overflow.append(block)
+                            continue
+
+                        polygon = block.get("overlay_polygon")
+                        target_box = block.get("overlay_bbox") or block.get("bbox")
+                        if not target_box or (not isinstance(polygon, list) and not block.get("overlay_bbox")):
+                            overflow.append(block)
+                            continue
                         rect = pymupdf.Rect(target_box) & page.rect
                         if rect.is_empty or rect.width < 5 or rect.height < 5:
                             overflow.append(block)
                             continue
 
-                        is_block_cleaned = (block.get("cleaned") is True)
                         patch_bytes = None
                         patch_np = None
-                        if is_block_cleaned and src_page.rect.width > 0 and src_page.rect.height > 0:
+                        if cleaned_image is not None and is_block_cleaned and src_page.rect.width > 0 and src_page.rect.height > 0:
                             scale_x = cleaned_image.width / src_page.rect.width
                             scale_y = cleaned_image.height / src_page.rect.height
                             cx0 = round((rect.x0 - src_page.rect.x0) * scale_x)
@@ -754,21 +915,6 @@ def _write_comic_pdf(
                         bg_luma = _perceptual_luma(raw_bg)
                         inferred_text_color = (0.95, 0.95, 0.95) if bg_luma < 0.45 else (0.06, 0.06, 0.06)
 
-                        trans_text = str(block.get("translated", "")).strip()
-                        orig_text = str(block.get("original", "")).strip()
-
-                        if not trans_text or not _has_renderable_content(trans_text):
-                            overflow.append(block)
-                            continue
-
-                        norm_trans = "".join(ch for ch in trans_text.casefold() if ch.isalnum())
-                        norm_orig = "".join(ch for ch in orig_text.casefold() if ch.isalnum())
-                        is_short_or_numeric = len(orig_text.split()) <= 2 or norm_orig.isdigit()
-                        if norm_orig and norm_orig == norm_trans and not is_block_cleaned and not is_short_or_numeric:
-                            overflow.append(block)
-                            continue
-
-                        max_size = min(16.0, max(6.5, rect.height * 0.45))
                         if patch_bytes:
                             block_fill = None
                         else:
@@ -784,101 +930,59 @@ def _write_comic_pdf(
                         else:
                             bubble_shape = "ellipse"
 
-                        poly = block.get("overlay_polygon")
+                        poly = polygon if isinstance(polygon, list) else block.get("overlay_polygon")
                         fill_poly = poly if (isinstance(poly, list) and len(poly) >= 3) else (True if bubble_shape == "ellipse" else None)
+                        max_size = min(16.0, max(6.5, rect.height * 0.45))
 
-                        if not _insert_fitted_text(
+                        renderable_blocks.append({
+                            "block": block,
+                            "rect": rect,
+                            "trans_text": trans_text,
+                            "max_size": max_size,
+                            "fill": block_fill,
+                            "fill_polygon": fill_poly,
+                            "background_image": patch_bytes,
+                            "erase_rect": block.get("text_erase_bbox"),
+                            "text_color": inferred_text_color,
+                            "bubble_shape": bubble_shape,
+                        })
+
+                    # Pass 1: Draw ALL cleaned background patches and fills for all renderable blocks FIRST
+                    for item in renderable_blocks:
+                        _draw_comic_block_background(
                             page,
-                            rect,
-                            trans_text,
+                            item["rect"],
+                            fill=item["fill"],
+                            fill_polygon=item["fill_polygon"],
+                            background_image=item["background_image"],
+                            erase_rect=item["erase_rect"],
+                            bubble_shape=item["bubble_shape"],
+                        )
+
+                    # Pass 2: Draw ALL translated textboxes afterward (with skip_background=True)
+                    for item in renderable_blocks:
+                        ok = _insert_fitted_text(
+                            page,
+                            item["rect"],
+                            item["trans_text"],
                             min_size=5.0,
-                            max_size=max_size,
-                            fill=block_fill,
-                            fill_polygon=fill_poly,
-                            background_image=patch_bytes,
-                            erase_rect=block.get("text_erase_bbox"),
-                            text_color=inferred_text_color,
-                            bubble_shape=bubble_shape,
-                        ):
-                            overflow.append(block)
+                            max_size=item["max_size"],
+                            fill=None,
+                            fill_polygon=None,
+                            background_image=None,
+                            erase_rect=None,
+                            text_color=item["text_color"],
+                            bubble_shape=item["bubble_shape"],
+                            skip_background=True,
+                        )
+                        if not ok:
+                            overflow.append(item["block"])
                 finally:
                     if cleaned_image is not None:
                         try:
                             cleaned_image.close()
                         except Exception:
                             pass
-                if include_source:
-                    transcript_pages.append((page_index + 1, page_blocks))
-                elif overflow:
-                    valid_ov = [b for b in overflow if _has_renderable_content(str(b.get("translated", "")))]
-                    if valid_ov:
-                        transcript_pages.append((page_index + 1, valid_ov))
-            else:
-                translated.insert_pdf(source, from_page=page_index, to_page=page_index)
-                page = translated[-1]
-                overflow = []
-                for block in page_blocks:
-                    try:
-                        trans_text = str(block.get("translated", "")).strip()
-                        orig_text = str(block.get("original", "")).strip()
-                        if not trans_text or not _has_renderable_content(trans_text):
-                            continue
-                        norm_trans = "".join(ch for ch in trans_text.casefold() if ch.isalnum())
-                        norm_orig = "".join(ch for ch in orig_text.casefold() if ch.isalnum())
-                        is_short_or_numeric = len(orig_text.split()) <= 2 or norm_orig.isdigit()
-                        if norm_orig and norm_orig == norm_trans and not is_short_or_numeric:
-                            overflow.append(block)
-                            continue
-                        polygon = block.get("overlay_polygon")
-                        target_box = block.get("overlay_bbox") or block.get("bbox")
-                        if not target_box or not isinstance(polygon, list):
-                            overflow.append(block)
-                            continue
-                        rect = pymupdf.Rect(target_box) & page.rect
-                        if rect.is_empty or rect.width < 5 or rect.height < 5:
-                            overflow.append(block)
-                            continue
-                        patch_bytes = None
-
-                        raw_color = block.get("background")
-                        if not isinstance(raw_color, (list, tuple)) or len(raw_color) < 3:
-                            raw_color = _sample_page_background_color(src_page, rect)
-                            block["background"] = raw_color
-                        bg_luma = _perceptual_luma(raw_color)
-                        if patch_bytes:
-                            fill = None
-                        elif min(float(c) for c in raw_color[:3]) >= 0.97:
-                            fill = (1.0, 1.0, 1.0)
-                        else:
-                            fill = tuple(max(0.0, min(1.0, float(c))) for c in raw_color[:3])
-
-                        inferred_text_color = (0.95, 0.95, 0.95) if bg_luma < 0.45 else (0.06, 0.06, 0.06)
-                        cat = str(block.get("category", "")).lower()
-                        b_shape = str(block.get("bubble_shape", "")).lower() or str(block.get("shape", "")).lower()
-                        if cat in ("narration", "narration_box", "box", "rect") or b_shape in ("rect", "box", "rectangle"):
-                            bubble_shape = "rect"
-                        else:
-                            bubble_shape = "ellipse"
-
-                        fill_poly = polygon if (isinstance(polygon, list) and len(polygon) >= 3) else (True if bubble_shape == "ellipse" else None)
-
-                        if not _insert_fitted_text(
-                            page,
-                            rect,
-                            trans_text,
-                            min_size=5.0,
-                            max_size=min(16.0, max(6.5, rect.height * 0.45)),
-                            fill=fill,
-                            fill_polygon=fill_poly,
-                            background_image=patch_bytes,
-                            erase_rect=block.get("text_erase_bbox"),
-                            text_color=inferred_text_color,
-                            bubble_shape=bubble_shape,
-                        ):
-                            overflow.append(block)
-                    except Exception as exc:
-                        logger.debug("Failed rendering block: %s", exc)
-                        overflow.append(block)
 
                 if include_source:
                     transcript_pages.append((page_index + 1, page_blocks))
@@ -895,6 +999,13 @@ def _write_comic_pdf(
         translated.set_metadata({"title": f"{input_path.stem} — tarjima qilingan komiks", "producer": "ScreenTranslator"})
         tmp_output_path = output_path.with_name(f"{output_path.name}.{uuid.uuid4().hex[:8]}.tmp")
         translated.save(str(tmp_output_path), garbage=4, deflate=True)
+        translated.close()
+        source.close()
+
+        if not tmp_output_path.exists() or tmp_output_path.stat().st_size < 100:
+            raise PdfJobError("Komiks tarjima PDF faylini yaratib bölmadi.")
+        os.replace(tmp_output_path, output_path)
+        save_ok = True
     finally:
         try:
             translated.close()
@@ -904,14 +1015,6 @@ def _write_comic_pdf(
             source.close()
         except Exception:
             pass
-
-    save_ok = False
-    try:
-        if tmp_output_path is None or not tmp_output_path.exists() or tmp_output_path.stat().st_size < 100:
-            raise PdfJobError("Komiks tarjima PDF faylini yaratib bölmadi.")
-        os.replace(tmp_output_path, output_path)
-        save_ok = True
-    finally:
         if not save_ok and tmp_output_path is not None and tmp_output_path.exists():
             try:
                 tmp_output_path.unlink()

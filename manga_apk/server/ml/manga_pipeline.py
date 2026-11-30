@@ -275,6 +275,9 @@ class MangaTranslationPipeline:
         if source_lang not in supported_langs:
             raise ValueError(f"Unsupported OCR source language: {source_lang}")
 
+        if reading_direction == "rtl" and source_lang in {"en", "ru", "ko", "fr", "de", "es", "it", "pt", "tr", "nl", "pl", "uz", "latin"}:
+            reading_direction = "ltr"
+
         w, h = orig_img.size
         ctd_mask = None
 

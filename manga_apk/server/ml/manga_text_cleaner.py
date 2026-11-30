@@ -145,6 +145,19 @@ def get_shared_simple_lama(device=None):
             else:
                 logger.info("Loaded shared SimpleLama default checkpoint on %s", dev)
         except Exception as e:
+            err_str = str(e).lower()
+            is_oom = (
+                (hasattr(torch, "cuda") and isinstance(e, getattr(torch.cuda, "OutOfMemoryError", ())))
+                or "out of memory" in err_str
+                or "cuda oom" in err_str
+            )
+            if is_oom:
+                import gc
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                logger.warning("Transient CUDA OOM loading shared SimpleLama; cache cleared, will retry later: %s", e)
+                return None
             logger.warning("Failed to load shared SimpleLama: %s (disabling further attempts)", e)
             _shared_simple_lama_failed = True
             return None
