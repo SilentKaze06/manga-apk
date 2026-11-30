@@ -63,7 +63,7 @@ def bake_all_models():
     )
     print(f"[bake_all_models] Saved comic-text-detector to {ctd_dir}")
 
-    # c) Download Qwen/Qwen3.5-9B weights (loaded in 4-bit NF4 at runtime on T4)
+    # c) Download Qwen/Qwen3.5-9B weights (loaded in 4-bit NF4 at runtime on the selected GPU)
     print("[bake_all_models] Downloading Qwen/Qwen3.5-9B weights...")
     huggingface_hub.snapshot_download(
         repo_id="Qwen/Qwen3.5-9B",
@@ -197,7 +197,7 @@ image = (
     )
     .run_function(bake_all_models)
     .env({
-        "SERVER_CODE_VERSION": "v95-modal-t4-rtdetr-ctd-lama",
+        "SERVER_CODE_VERSION": "2026-11-30-v96-modal-a10g-rtdetr-ctd-qwen35-9b",
         "MANGA_USE_FP16": "1",
         "HF_HUB_OFFLINE": "1",
         "TRANSFORMERS_OFFLINE": "1",
@@ -376,7 +376,7 @@ def test_detect(image: str, out: str = "debug_detect.png"):
 async def translate_page_remote(image_bytes: bytes, target_lang: str = "uz", lang: str = "auto") -> bytes:
     """
     Runs the full end-to-end /translate-page-image pipeline (detection, LaMa cleaning,
-    Qwen3.5-9B OCR + translation, and typesetting) on Modal T4 GPU.
+    Qwen3.5-9B OCR + translation, and typesetting) on the configured Modal GPU.
     """
     import io
     import sys
