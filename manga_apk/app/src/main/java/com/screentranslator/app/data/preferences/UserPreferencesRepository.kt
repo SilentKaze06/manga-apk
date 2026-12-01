@@ -41,7 +41,11 @@ data class UserSettings(
 class UserPreferencesRepository(private val context: Context) {
 
     companion object {
-        fun defaultMangaServerUrl(): String = if (BuildConfig.DEBUG) "http://10.0.2.2:8000" else ""
+        fun defaultMangaServerUrl(): String = if (BuildConfig.DEBUG) {
+            "http://10.0.2.2:8000"
+        } else {
+            "https://silentkaze06--manga-translator-fastapi-app.us-east.modal.run"
+        }
         private val DEFAULT_SETTINGS = UserSettings()
     }
 
