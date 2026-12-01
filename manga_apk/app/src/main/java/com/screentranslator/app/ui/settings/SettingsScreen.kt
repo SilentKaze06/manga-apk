@@ -88,7 +88,6 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.screentranslator.app.data.model.MangaSourceLanguage
 import com.screentranslator.app.data.model.TargetLanguage
-import com.screentranslator.app.data.model.TranslationEngineType
 import com.screentranslator.app.data.model.TranslationHistoryEntry
 import com.screentranslator.app.data.model.TranslationMode
 import com.screentranslator.app.ui.pdf.PdfTranslationScreen
@@ -215,8 +214,8 @@ fun SettingsScreen(
                         onToggleUseMangaServer = { url, use, key ->
                             viewModel.updateMangaServerSettings(url, use, key)
                         },
-                        onSaveApiSettings = { engine, deepl, libreUrl, libreKey, mangaUrl, useServer, mangaKey ->
-                            viewModel.saveApiSettings(engine, deepl, libreUrl, libreKey, mangaUrl, useServer, mangaKey)
+                        onSaveApiSettings = { mangaUrl, useServer, mangaKey ->
+                            viewModel.saveApiSettings(mangaUrl, useServer, mangaKey)
                         },
                         onResetSaveSuccess = { viewModel.resetApiSaveSuccess() },
                         onResetHealthStatus = { viewModel.clearServerHealthStatus() },
@@ -623,17 +622,13 @@ private fun ApiTabContent(
     onToggleTranslationMode: (TranslationMode) -> Unit,
     onSelectMangaSourceLanguage: (MangaSourceLanguage) -> Unit,
     onToggleUseMangaServer: (String, Boolean, String) -> Unit,
-    onSaveApiSettings: (TranslationEngineType, String, String, String, String, Boolean, String) -> Unit,
+    onSaveApiSettings: (String, Boolean, String) -> Unit,
     onResetSaveSuccess: () -> Unit,
     onResetHealthStatus: () -> Unit,
     onTestMangaServer: (String, String) -> Unit
 ) {
     var draftUrl by rememberSaveable { mutableStateOf(settings.mangaServerUrl) }
     var draftKey by rememberSaveable { mutableStateOf(settings.mangaServerApiKey) }
-    var draftEngine by rememberSaveable { mutableStateOf(settings.engineType) }
-    var draftDeeplKey by rememberSaveable { mutableStateOf(settings.deeplApiKey) }
-    var draftLibreUrl by rememberSaveable { mutableStateOf(settings.libreTranslateUrl) }
-    var draftLibreKey by rememberSaveable { mutableStateOf(settings.libreTranslateApiKey) }
     var draftUseServer by rememberSaveable { mutableStateOf(settings.useMangaServer) }
     var serverToggleError by remember { mutableStateOf<String?>(null) }
 
@@ -641,26 +636,14 @@ private fun ApiTabContent(
     // without overwriting in-progress user edits.
     var lastSyncedUrl by remember { mutableStateOf(settings.mangaServerUrl) }
     var lastSyncedKey by remember { mutableStateOf(settings.mangaServerApiKey) }
-    var lastSyncedEngine by remember { mutableStateOf(settings.engineType) }
-    var lastSyncedDeeplKey by remember { mutableStateOf(settings.deeplApiKey) }
-    var lastSyncedLibreUrl by remember { mutableStateOf(settings.libreTranslateUrl) }
-    var lastSyncedLibreKey by remember { mutableStateOf(settings.libreTranslateApiKey) }
     var lastSyncedUseServer by remember { mutableStateOf(settings.useMangaServer) }
 
     LaunchedEffect(settings) {
         if (draftUrl == lastSyncedUrl) draftUrl = settings.mangaServerUrl
         if (draftKey == lastSyncedKey) draftKey = settings.mangaServerApiKey
-        if (draftEngine == lastSyncedEngine) draftEngine = settings.engineType
-        if (draftDeeplKey == lastSyncedDeeplKey) draftDeeplKey = settings.deeplApiKey
-        if (draftLibreUrl == lastSyncedLibreUrl) draftLibreUrl = settings.libreTranslateUrl
-        if (draftLibreKey == lastSyncedLibreKey) draftLibreKey = settings.libreTranslateApiKey
         if (draftUseServer == lastSyncedUseServer) draftUseServer = settings.useMangaServer
         lastSyncedUrl = settings.mangaServerUrl
         lastSyncedKey = settings.mangaServerApiKey
-        lastSyncedEngine = settings.engineType
-        lastSyncedDeeplKey = settings.deeplApiKey
-        lastSyncedLibreUrl = settings.libreTranslateUrl
-        lastSyncedLibreKey = settings.libreTranslateApiKey
         lastSyncedUseServer = settings.useMangaServer
     }
 
@@ -672,18 +655,9 @@ private fun ApiTabContent(
             com.screentranslator.app.data.network.ServerEndpoint.normalize(trimmedMangaUrl, com.screentranslator.app.BuildConfig.DEBUG)
         }
     }
-    val trimmedLibreUrl = draftLibreUrl.trim()
-    val libreEndpoint = runCatching {
-        com.screentranslator.app.data.network.ServerEndpoint.normalize(trimmedLibreUrl, com.screentranslator.app.BuildConfig.DEBUG)
-    }
-    val libreUrlValid = draftEngine != TranslationEngineType.LIBRE_TRANSLATE || libreEndpoint.isSuccess
     val serverToggleValid = !draftUseServer || (trimmedMangaUrl.isNotEmpty() && endpoint.isSuccess)
     val dirty = draftUrl != settings.mangaServerUrl ||
             draftKey != settings.mangaServerApiKey ||
-            draftEngine != settings.engineType ||
-            draftDeeplKey != settings.deeplApiKey ||
-            draftLibreUrl != settings.libreTranslateUrl ||
-            draftLibreKey != settings.libreTranslateApiKey ||
             draftUseServer != settings.useMangaServer
 
     LaunchedEffect(draftUrl, draftKey) {
@@ -945,87 +919,9 @@ private fun ApiTabContent(
             StyledTextField(draftKey, { draftKey = it }, "Server API Kaliti", "API kalitini kiriting (agar talab qilinsa)", isPassword = true)
         }
 
-        // ─── Translation Engine & API Keys Section ───────────────────
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
-                .background(StudioSurface)
-                .border(1.dp, StudioBorder, RoundedCornerShape(8.dp))
-                .padding(14.dp)
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    "TARJIMA DVIGATELI VA KALITLAR",
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = StudioTextTertiary,
-                    letterSpacing = 1.sp
-                )
-
-                // Engine selector tabs
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    listOf(
-                        TranslationEngineType.MY_MEMORY to "MyMemory",
-                        TranslationEngineType.DEEPL to "DeepL",
-                        TranslationEngineType.LIBRE_TRANSLATE to "LibreTranslate"
-                    ).forEach { (engine, label) ->
-                        val isSel = draftEngine == engine
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(4.dp))
-                                .background(if (isSel) StudioWhite else StudioRaised)
-                                .border(1.dp, if (isSel) StudioWhite else StudioBorder, RoundedCornerShape(4.dp))
-                                .clickable { draftEngine = engine }
-                                .padding(vertical = 8.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                label,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (isSel) StudioBlack else StudioWhite
-                            )
-                        }
-                    }
-                }
-
-                when (draftEngine) {
-                    TranslationEngineType.MY_MEMORY -> {
-                        Text(
-                            "MyMemory: Bepul onlayn tarjima (kuniga 5,000 so'z). Shaxsiy API kalit talab etilmaydi.",
-                            color = StudioTextTertiary,
-                            fontSize = 11.sp
-                        )
-                    }
-                    TranslationEngineType.DEEPL -> {
-                        Text(
-                            "DeepL: Yuqori aniqlikdagi sun'iy intellekt tarjimasi (Free :fx yoki Pro kalit).",
-                            color = StudioTextTertiary,
-                            fontSize = 11.sp
-                        )
-                        StyledTextField(draftDeeplKey, { draftDeeplKey = it }, "DeepL API Kaliti", "Masalan: abc123...:fx", isPassword = true)
-                    }
-                    TranslationEngineType.LIBRE_TRANSLATE -> {
-                        Text(
-                            "LibreTranslate: Ochiq kodli yoki shaxsiy serveringizdagi tarjima tizimi.",
-                            color = StudioTextTertiary,
-                            fontSize = 11.sp
-                        )
-                        StyledTextField(draftLibreUrl, { draftLibreUrl = it }, "LibreTranslate Server URL", "https://translate.terraprint.co")
-                        libreEndpoint.exceptionOrNull()?.message?.let { errMsg ->
-                            Text(errMsg, color = StudioDestructive, fontSize = 11.sp)
-                        }
-                        StyledTextField(draftLibreKey, { draftLibreKey = it }, "LibreTranslate API Kaliti (ixtiyoriy)", "Ixtiyoriy kalit", isPassword = true)
-                    }
-                }
-            }
+        Box(modifier = Modifier.fillMaxWidth().background(StudioSurface).padding(14.dp)) {
+            Text("Tarjima: Qwen lokal modeli. Modal/server manzilini yuqorida kiriting; tashqi tarjima API kalitlari ishlatilmaydi.", color = StudioTextSecondary, fontSize = 12.sp)
         }
-
         if (trimmedMangaUrl.isNotEmpty()) {
             endpoint.exceptionOrNull()?.message?.let {
                 Text(it, color = StudioDestructive, fontSize = 11.sp)
@@ -1035,16 +931,11 @@ private fun ApiTabContent(
         // Primary Action: Save Button
         Button(
             onClick = {
-                val safeLibreUrl = libreEndpoint.getOrNull() ?: settings.libreTranslateUrl
                 val safeMangaUrl = endpoint.getOrDefault("")
                 val safeUseServer = draftUseServer && safeMangaUrl.isNotEmpty()
-                onSaveApiSettings(
-                    draftEngine, draftDeeplKey, safeLibreUrl,
-                    draftLibreKey, safeMangaUrl,
-                    safeUseServer, draftKey
-                )
+                onSaveApiSettings(safeMangaUrl, safeUseServer, draftKey)
             },
-            enabled = dirty && endpoint.isSuccess && libreUrlValid && serverToggleValid,
+            enabled = dirty && endpoint.isSuccess && serverToggleValid,
             modifier = Modifier.fillMaxWidth().height(48.dp),
             shape = RoundedCornerShape(6.dp),
             colors = ButtonDefaults.buttonColors(
@@ -1144,7 +1035,7 @@ private fun AboutTabContent() {
             color = StudioWhite
         )
         Text(
-            "Production Build v${com.screentranslator.app.BuildConfig.VERSION_NAME} · Gemini 3.5 Inside",
+            "Production Build v${com.screentranslator.app.BuildConfig.VERSION_NAME} · Qwen lokal",
             fontSize = 11.sp,
             color = StudioAccentEmerald,
             fontWeight = FontWeight.SemiBold
@@ -1172,7 +1063,7 @@ private fun AboutTabContent() {
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             InfoChip("OCR", "Paddle + Manga", modifier = Modifier.weight(1f))
-            InfoChip("AI Model", "Gemini 3.5", modifier = Modifier.weight(1f))
+            InfoChip("AI Model", "Qwen 3.5", modifier = Modifier.weight(1f))
             InfoChip("Inpaint", "PyMuPDF", modifier = Modifier.weight(1f))
         }
 
@@ -1193,7 +1084,7 @@ private fun AboutTabContent() {
             listOf(
                 "Komiks rejimi: personaj rasmlari saqlanadi, dialog bulutlari tozalanadi",
                 "Kitob rejimi: matnli va skaner sahifalar avtomatik reflow qilinadi",
-                "Google AI Studio Gemini 3.5 Flash-lite orqali benuqson tarjima",
+                "Modal serverida lokal Qwen 3.5 modeli orqali tarjima",
                 "Matnlar qöşilib ketişini avtomatik ajratuvçi leksik filtr",
                 "Ilova yopilganda ham fonda davom etuvçi xizmat (Foreground Service)",
                 "Töğridan-töğri tahrirlaş va PDFni qayta tiklaş imkoniyati"

@@ -12,7 +12,6 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.screentranslator.app.BuildConfig
 import com.screentranslator.app.data.model.MangaSourceLanguage
 import com.screentranslator.app.data.model.TargetLanguage
-import com.screentranslator.app.data.model.TranslationEngineType
 import com.screentranslator.app.data.model.TranslationMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -28,10 +27,6 @@ val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "us
  */
 data class UserSettings(
     val targetLanguage: TargetLanguage = TargetLanguage.UZBEK,
-    val engineType: TranslationEngineType = TranslationEngineType.MY_MEMORY,
-    val deeplApiKey: String = "",
-    val libreTranslateUrl: String = "https://libretranslate.com",
-    val libreTranslateApiKey: String = "",
     val isServiceActive: Boolean = false,
     val translationMode: TranslationMode = TranslationMode.STANDARD,
     val mangaSourceLanguage: MangaSourceLanguage = MangaSourceLanguage.AUTO,
@@ -52,10 +47,6 @@ class UserPreferencesRepository(private val context: Context) {
 
     private object PreferencesKeys {
         val TARGET_LANGUAGE = stringPreferencesKey("target_language")
-        val ENGINE_TYPE = stringPreferencesKey("engine_type")
-        val DEEPL_API_KEY = stringPreferencesKey("deepl_api_key")
-        val LIBRE_TRANSLATE_URL = stringPreferencesKey("libre_translate_url")
-        val LIBRE_TRANSLATE_API_KEY = stringPreferencesKey("libre_translate_api_key")
         val IS_SERVICE_ACTIVE = booleanPreferencesKey("is_service_active")
         val TRANSLATION_MODE = stringPreferencesKey("translation_mode")
         val MANGA_SOURCE_LANGUAGE = stringPreferencesKey("manga_source_language")
@@ -87,10 +78,6 @@ class UserPreferencesRepository(private val context: Context) {
         .map { preferences ->
             val defaults = DEFAULT_SETTINGS
             val targetLangCode = preferences[PreferencesKeys.TARGET_LANGUAGE] ?: defaults.targetLanguage.code
-            val engineTypeName = preferences[PreferencesKeys.ENGINE_TYPE] ?: defaults.engineType.name
-            val deeplKey = decryptOrRaw(preferences[PreferencesKeys.DEEPL_API_KEY])
-            val libreUrl = preferences[PreferencesKeys.LIBRE_TRANSLATE_URL] ?: defaults.libreTranslateUrl
-            val libreKey = decryptOrRaw(preferences[PreferencesKeys.LIBRE_TRANSLATE_API_KEY])
             val isServiceActive = preferences[PreferencesKeys.IS_SERVICE_ACTIVE] ?: defaults.isServiceActive
             val modeId = preferences[PreferencesKeys.TRANSLATION_MODE] ?: defaults.translationMode.id
             val mangaLangCode = preferences[PreferencesKeys.MANGA_SOURCE_LANGUAGE] ?: defaults.mangaSourceLanguage.code
@@ -107,10 +94,6 @@ class UserPreferencesRepository(private val context: Context) {
 
             UserSettings(
                 targetLanguage = TargetLanguage.fromCode(targetLangCode),
-                engineType = TranslationEngineType.fromName(engineTypeName),
-                deeplApiKey = deeplKey,
-                libreTranslateUrl = libreUrl,
-                libreTranslateApiKey = libreKey,
                 isServiceActive = isServiceActive,
                 translationMode = TranslationMode.fromId(modeId),
                 mangaSourceLanguage = MangaSourceLanguage.fromCode(mangaLangCode),
@@ -136,25 +119,6 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun updateMangaSourceLanguage(language: MangaSourceLanguage) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.MANGA_SOURCE_LANGUAGE] = language.code
-        }
-    }
-
-    suspend fun updateEngineType(engineType: TranslationEngineType) {
-        context.dataStore.edit { preferences ->
-            preferences[PreferencesKeys.ENGINE_TYPE] = engineType.name
-        }
-    }
-
-    suspend fun updateDeeplApiKey(apiKey: String) {
-        context.dataStore.edit { preferences ->
-            preferences[PreferencesKeys.DEEPL_API_KEY] = if (apiKey.isBlank()) "" else PdfJobTokenVault.encrypt(apiKey.trim())
-        }
-    }
-
-    suspend fun updateLibreTranslateSettings(url: String, apiKey: String) {
-        context.dataStore.edit { preferences ->
-            preferences[PreferencesKeys.LIBRE_TRANSLATE_URL] = url.trim()
-            preferences[PreferencesKeys.LIBRE_TRANSLATE_API_KEY] = if (apiKey.isBlank()) "" else PdfJobTokenVault.encrypt(apiKey.trim())
         }
     }
 

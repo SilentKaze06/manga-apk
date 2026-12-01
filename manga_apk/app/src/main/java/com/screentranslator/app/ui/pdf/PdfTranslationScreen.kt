@@ -416,7 +416,7 @@ fun PdfTranslationScreen(
                             .padding(horizontal = 6.dp, vertical = 2.dp)
                     ) {
                         Text(
-                            "AI GEMINI",
+                            "QWEN LOKAL",
                             fontSize = 9.sp,
                             fontWeight = FontWeight.Bold,
                             color = StudioAccentEmerald,
@@ -710,7 +710,7 @@ fun PdfTranslationScreen(
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                "Maksimal hajm: 50 MB · 500 sahifagaça · AI Gemini Vision",
+                                "Maksimal hajm: 50 MB · 500 sahifagaça · Qwen lokal modeli",
                                 color = StudioTextTertiary,
                                 fontSize = 11.sp
                             )

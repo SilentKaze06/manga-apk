@@ -20,7 +20,6 @@ from ml.qwen_vl_engine import (
     clean_qwen_output_text,
     parse_ocr_translate_json,
 )
-import gemini_translator
 
 
 class _DummyUploadFile:
@@ -46,7 +45,6 @@ class LegacyOcrRemovalImportTests(unittest.TestCase):
                 "ml.comic_detector",
                 "ml.qwen_vl_engine",
                 "ml.manga_pipeline",
-                "gemini_translator",
                 "routes_pdf",
                 "main",
             ):
@@ -198,129 +196,24 @@ class ComicDetectorAndPipelineSchemaTests(unittest.TestCase):
         pipe.qwen_engine.ocr_and_translate_crops.assert_not_called()
 
 
-class ApiRoutingAndGeminiTests(unittest.TestCase):
-    def test_detect_and_translate_defaults_to_qwen_without_calling_gemini(self):
+class QwenApiRoutingTests(unittest.TestCase):
+    def test_detect_and_translate_uses_qwen_translation_from_pipeline(self):
         import main as server_main
-
-        img = Image.new("RGB", (200, 200), (255, 255, 255))
+        img = Image.new("RGB", (40, 40), "white")
         buf = io.BytesIO()
         img.save(buf, format="PNG")
-
-        fake_pipe = SimpleNamespace(
-            process_page=Mock(
-                return_value={
-                    "detected_source_lang": "en",
-                    "requires_ocr_fallback": False,
-                    "translator_used": "qwen3.5-9b",
-                    "dialogues": [
-                        {
-                            "bubble_id": 1,
-                            "block_id": "b_1",
-                            "bbox": [10, 10, 120, 80],
-                            "transcription": "GO!",
-                            "translation": "KETDIK!",
-                            "category": "speech_bubble",
-                            "is_dark": False,
-                        }
-                    ],
-                }
-            )
-        )
-
-        # Even if GEMINI_API_KEY exists in env, default call (no explicit request) uses Qwen3.5-9B with 0 Gemini calls
-        with patch.object(server_main, "get_manga_pipeline", return_value=fake_pipe), patch.object(
-            server_main, "resolve_gemini_api_key", return_value="env-key-should-not-fire"
-        ), patch(
-            "gemini_translator.translate_dialogues_with_gemini",
-            side_effect=AssertionError("Gemini must not be called when Qwen3.5-9B handles default translation"),
-        ):
-            res = asyncio.run(
-                server_main.detect_and_translate(
-                    file=_DummyUploadFile(buf.getvalue()),
-                    lang="auto",
-                    target_lang="uz",
-                    _authorized=None,
-                )
-            )
-        self.assertEqual(res["translator_used"], "qwen3.5-9b")
-        self.assertEqual(res["blocks"][0]["translated_text"], "KETDIK!")
-        self.assertNotIn("warning", res)
-
-    def test_detect_and_translate_uses_gemini_only_when_explicitly_requested(self):
-        import main as server_main
-
-        img = Image.new("RGB", (200, 200), (255, 255, 255))
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-
-        fake_pipe = SimpleNamespace(
-            process_page=Mock(
-                return_value={
-                    "detected_source_lang": "en",
-                    "requires_ocr_fallback": False,
-                    "dialogues": [
-                        {
-                            "bubble_id": 1,
-                            "block_id": "b_1",
-                            "bbox": [10, 10, 120, 80],
-                            "transcription": "SO?",
-                            "category": "speech_bubble",
-                        }
-                    ],
-                }
-            )
-        )
-
-        with patch.object(server_main, "get_manga_pipeline", return_value=fake_pipe), patch(
-            "gemini_translator.translate_dialogues_with_gemini",
-            return_value={"b_1": "XO'SH?"},
-        ) as mock_gem:
-            res = asyncio.run(
-                server_main.detect_and_translate(
-                    file=_DummyUploadFile(buf.getvalue()),
-                    lang="en",
-                    target_lang="uz",
-                    gemini_api_key="explicit-key",
-                    use_gemini=True,
-                    _authorized=None,
-                )
-            )
-        self.assertEqual(res["translator_used"], "gemini")
-        self.assertEqual(res["blocks"][0]["translated_text"], "XO'SH?")
-        mock_gem.assert_called_once()
-        # Verify OCR-only target_lang=None was passed to pipeline
-        self.assertIsNone(fake_pipe.process_page.call_args.kwargs.get("target_lang"))
-
-    def test_gemini_prompt_is_unordered_and_strips_markdown(self):
-        from unittest.mock import MagicMock
-        captured = {}
-
-        def fake_urlopen(req, timeout=None):
-            captured["payload"] = json.loads(req.data.decode("utf-8"))
-            resp = MagicMock()
-            resp.__enter__.return_value = resp
-            resp.read.return_value = json.dumps(
-                {
-                    "candidates": [
-                        {
-                            "content": {
-                                "parts": [{"text": json.dumps({"[b_1]": "_Salom_ *dunyo*!"})}]
-                            }
-                        }
-                    ]
-                }
-            ).encode("utf-8")
-            return resp
-
-        gemini_translator._gemini_rate_limited_until = 0.0
-        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
-            out = gemini_translator.translate_dialogues_with_gemini(
-                ["Hello world!"], "uz", "en", api_key="k123", block_ids=["b_1"], return_dict=True
-            )
-        sys_prompt = captured["payload"]["systemInstruction"]["parts"][0]["text"]
-        self.assertIn("unordered comic dialogue bubbles", sys_prompt)
-        self.assertEqual(out["b_1"], "Salom dunyo!")
-
+        pipe = SimpleNamespace(process_page=Mock(return_value={
+            "detected_source_lang": "en", "requires_ocr_fallback": False,
+            "translator_used": "qwen3.5-9b",
+            "dialogues": [{"bubble_id": 1, "block_id": "b_1", "bbox": [1, 1, 30, 30],
+                           "transcription": "Hello", "translation": "Salom", "category": "speech_bubble"}],
+        }))
+        with patch.object(server_main, "get_manga_pipeline", return_value=pipe):
+            result = asyncio.run(server_main.detect_and_translate(
+                file=_DummyUploadFile(buf.getvalue()), lang="en", target_lang="uz", _authorized=None
+            ))
+        self.assertEqual(result["translator_used"], "qwen3.5-9b")
+        self.assertEqual(result["blocks"][0]["translated_text"], "Salom")
     def test_ctd_deduplicates_nested_blocks_but_keeps_pinched_lobes(self):
         from ml.comic_detector import _deduplicate_blocks
 

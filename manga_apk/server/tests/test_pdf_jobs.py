@@ -21,10 +21,6 @@ _test_job_directory = tempfile.TemporaryDirectory(prefix="manga_test_app_")
 atexit.register(_test_job_directory.cleanup)
 with patch.dict(os.environ, {
     "MANGA_PDF_JOB_DIR": _test_job_directory.name,
-    "DEEPL_API_KEY": "",
-    "DEEPL_API_KEY_FILE": "",
-    "GEMINI_API_KEY": "",
-    "GEMINI_API_KEY_FILE": "",
 }):
     import main as server_main
 from pdf_jobs import (PdfJobManager, PdfQueueFullError, _read_page_blocks,
@@ -44,10 +40,6 @@ class PdfJobPipelineTests(unittest.TestCase):
         pipeline.start()
         self.addCleanup(pipeline.stop)
         env_keys = patch.dict(os.environ, {
-            "DEEPL_API_KEY": "",
-            "DEEPL_API_KEY_FILE": "",
-            "GEMINI_API_KEY": "",
-            "GEMINI_API_KEY_FILE": "",
         })
         env_keys.start()
         self.addCleanup(env_keys.stop)
@@ -524,49 +516,6 @@ class PdfJobPipelineTests(unittest.TestCase):
             self.assertEqual(pixels.pixel(150, 250), (255, 255, 255))
             self.assertEqual(pixels.pixel(25, 25), (255, 255, 255))
 
-    def test_translation_routes_use_timeouts_and_html_fallback(self):
-        response = io.BytesIO(b'<div class="result-container">Salom &amp; dunyo</div>')
-        with patch.object(server_main.urllib.request, "urlopen", side_effect=[TimeoutError(), response]) as request:
-            result = server_main.translate_text("Hello world", "uz", "en")
-        self.assertEqual(result, "Salom & dunyo")
-        self.assertEqual(request.call_count, 2)
-        for call in request.call_args_list:
-            self.assertGreater(call.kwargs["timeout"], 0)
-            self.assertLessEqual(call.kwargs["timeout"], server_main.TRANSLATION_TIMEOUT_SECONDS)
-
-    def test_translation_stops_after_two_failed_routes(self):
-        with patch.object(server_main.urllib.request, "urlopen", side_effect=TimeoutError()) as request:
-            self.assertIsNone(server_main.translate_text("Hello", "uz", "en"))
-        self.assertEqual(request.call_count, 2)
-
-    def test_slow_translation_response_cannot_extend_retry_budget(self):
-        response = io.BytesIO(b'partial response')
-        with patch.object(server_main.urllib.request, "urlopen", return_value=response) as request:
-            with patch.object(server_main, "TRANSLATION_TIMEOUT_SECONDS", 8):
-                with patch.object(server_main.time, "monotonic", side_effect=[0, 0, 0, 17, 17]):
-                    self.assertIsNone(server_main.translate_text("Hello", "uz", "en"))
-        self.assertEqual(request.call_count, 1)
-
-    def test_cancel_during_first_translation_route_skips_fallback(self):
-        canceled = threading.Event()
-        def timeout_and_cancel(*args, **kwargs):
-            canceled.set()
-            raise TimeoutError()
-        with patch.object(server_main.urllib.request, "urlopen", side_effect=timeout_and_cancel) as request:
-            with self.assertRaises(InterruptedError):
-                server_main.translate_text("Hello", "uz", "en", cancel_event=canceled)
-        self.assertEqual(request.call_count, 1)
-
-    def test_cancellation_between_chunks_prevents_more_translation(self):
-        canceled = threading.Event()
-        translator = Mock(side_effect=lambda *args: (canceled.set() or "translated"))
-        with patch.dict(os.environ, {"MANGA_PDF_PAGE_WORKERS": "1"}):
-            with self.assertRaises(InterruptedError):
-                translate_pdf_file(self.input_path, self.output_path, self.cache_path, "Sample", "en", "uz",
-                                   "translated", translator, lambda *args: None, canceled)
-        self.assertEqual(translator.call_count, 1)
-        self.assertFalse(self.output_path.exists())
-
     def test_queue_limit_rejects_upload_and_resume_until_capacity_is_free(self):
         with patch.dict(os.environ, {"MANGA_PDF_MAX_PENDING_JOBS": "1"}):
             manager = PdfJobManager(self.root / "bounded-jobs")
@@ -606,10 +555,7 @@ class PdfJobPipelineTests(unittest.TestCase):
         isolated = importlib.util.module_from_spec(spec)
         clean_environment = {key: value for key, value in os.environ.items()
                              if key not in {
-                                 "MANGA_SERVER_API_KEY", "MANGA_ALLOW_UNAUTHENTICATED",
-                                 "DEEPL_API_KEY", "DEEPL_API_KEY_FILE",
-                                 "GEMINI_API_KEY", "GEMINI_API_KEY_FILE"
-                             }}
+                                 "MANGA_SERVER_API_KEY", "MANGA_ALLOW_UNAUTHENTICATED",                             }}
         clean_environment["MANGA_PDF_JOB_DIR"] = str(self.root / "isolated-config-jobs")
         with patch.dict(os.environ, clean_environment, clear=True):
             spec.loader.exec_module(isolated)
@@ -792,7 +738,7 @@ class PdfJobPipelineTests(unittest.TestCase):
         red_pixels = [1 for y in range(pix.height) for x in range(pix.width) if pix.pixel(x, y)[0] > 200 and pix.pixel(x, y)[1] < 50]
         self.assertEqual(len(red_pixels), 0, "Background erasure was committed despite insert failure!")
 
-    def test_concurrency_resume_gemini_key_and_cleanup_lock(self):
+    def test_concurrency_resume_and_cleanup_lock(self):
         data_dir = self.root / "jobs_concurrency"
         manager = PdfJobManager(data_dir)
         created = manager.create_job(
@@ -806,8 +752,7 @@ class PdfJobPipelineTests(unittest.TestCase):
         )
         job_id = created["job_id"]
         manager.cancel(job_id)
-        resumed = manager.resume(job_id, gemini_api_key="custom_gemini_key_123")
-        self.assertEqual(manager._api_keys.get(job_id), "custom_gemini_key_123")
+        resumed = manager.resume(job_id)
         self.assertEqual(resumed["status"], "queued")
 
         # Test _cleanup_expired while correction_lock is held
@@ -897,14 +842,7 @@ class PdfJobPipelineTests(unittest.TestCase):
         self.assertEqual(rect_calls, [])
         doc.close()
 
-        # 5. resume_pdf_translation forwards x_gemini_api_key header to pdf_job_manager.resume
-        import main as server_main
-        with patch.object(server_main, "PDF_ENABLED", True), patch.object(
-            server_main.pdf_job_manager, "resume", return_value={"job_id": "j1", "status": "queued"}
-        ) as mock_resume:
-            out_r = server_main.resume_pdf_translation("j1", None, None, x_gemini_api_key="hdr_gem_key_99")
-            self.assertEqual(out_r["status"], "queued")
-            mock_resume.assert_called_once_with("j1", gemini_api_key="hdr_gem_key_99")
+
 
 
 if __name__ == "__main__":

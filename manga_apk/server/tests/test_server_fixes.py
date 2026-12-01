@@ -9,7 +9,6 @@ import tempfile
 import threading
 import time
 import unittest
-import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -28,16 +27,10 @@ else:
         os.environ,
         {
             "MANGA_PDF_JOB_DIR": _tmp_job_dir.name,
-            "DEEPL_API_KEY": "",
-            "DEEPL_API_KEY_FILE": "",
-            "GEMINI_API_KEY": "",
-            "GEMINI_API_KEY_FILE": "",
         },
     ):
         import main as server_main
 
-import deepl_translator
-import gemini_translator
 import pdf_jobs
 import pdf_renderer
 import routes_pdf
@@ -100,8 +93,8 @@ class ServerCleanAndRenderTests(unittest.TestCase):
                     "cleaned_bubble_ids": [1],
                     "detected_source_lang": "en",
                     "dialogues": [
-                        {"bubble_id": 1, "block_id": "b_1", "bbox": [10, 10, 80, 60], "transcription": "ONE", "category": "speech_bubble"},
-                        {"bubble_id": 2, "block_id": "b_2", "bbox": [10, 80, 120, 140], "transcription": "TWO", "category": "speech_bubble"},
+                        {"bubble_id": 1, "block_id": "b_1", "bbox": [10, 10, 80, 60], "transcription": "ONE", "translation": "BIR", "category": "speech_bubble"},
+                        {"bubble_id": 2, "block_id": "b_2", "bbox": [10, 80, 120, 140], "transcription": "TWO", "translation": "IKKI", "category": "speech_bubble"},
                         {"bubble_id": 3, "block_id": "sfx_3", "bbox": [130, 130, 200, 190], "transcription": "BOOM", "category": "sfx"},
                     ],
                 }
@@ -118,9 +111,6 @@ class ServerCleanAndRenderTests(unittest.TestCase):
             server_main, "get_manga_cleaner", return_value=fake_cleaner
         ), patch.object(
             server_main, "clean_bubble_crop", side_effect=spy_clean_bubble_crop, create=True
-        ), patch(
-            "gemini_translator.translate_dialogues_with_gemini",
-            return_value={"b_1": "BIR", "b_2": "IKKI"},
         ), patch(
             "ml.typesetting.render_translated_dialogues", side_effect=lambda im, dlgs: im
         ):
@@ -173,17 +163,13 @@ class ServerCleanAndRenderTests(unittest.TestCase):
                 "detected_source_lang": "en",
                 "requires_ocr_fallback": False,
                 "dialogues": [
-                    {"bubble_id": 1, "block_id": "b_1", "bbox": [10, 10, 150, 90], "transcription": "HI", "category": "speech_bubble"},
+                    {"bubble_id": 1, "block_id": "b_1", "bbox": [10, 10, 150, 90], "transcription": "HI", "translation": "SALOM", "category": "speech_bubble"},
                     {"bubble_id": 2, "block_id": "sfx_1", "bbox": [10, 110, 80, 160], "transcription": "BAM", "category": "sfx"},
                 ],
             }
 
         fake_pipe = SimpleNamespace(process_page=fake_process_page)
-        with patch.object(server_main, "get_manga_pipeline", return_value=fake_pipe), patch.object(
-            server_main, "resolve_gemini_api_key", return_value="dummy-key"
-        ), patch(
-            "gemini_translator.translate_dialogues_with_gemini", return_value={"b_1": "SALOM"}
-        ):
+        with patch.object(server_main, "get_manga_pipeline", return_value=fake_pipe):
             res = asyncio.run(
                 server_main.detect_and_translate(
                     file=DummyUploadFile(buf.getvalue()),
@@ -346,10 +332,7 @@ class ServerOcrRoutingAndJobTests(unittest.TestCase):
             txt, detected = asyncio.run(server_main.dispatch_manga_ocr(buf.getvalue(), img, "auto"))
         self.assertEqual(txt, "HELLO")
         self.assertEqual(detected, "en")
-
-        with patch.object(server_main, "resolve_gemini_api_key", return_value=None), patch.object(
-            server_main, "translate_text", return_value="SALOM"
-        ):
+        with patch.object(server_main, "translate_text", return_value="SALOM"):
             res = asyncio.run(
                 server_main.translate_manga(
                     file=None, text="テスト", lang="ja", target_lang="uz", _authorized=None
@@ -435,103 +418,12 @@ class TranslatorAndParserTests(unittest.TestCase):
         for phrase in ("WHY STOP", "CAN YOU HELP", "ARE YOU UP", "DID YOU SLEEP", "HOW DEEP", "WHY 7", "SENPAI", "TSUMIKI", "1990s"):
             self.assertEqual(text_translator.clean_comic_dialogue_text(phrase), phrase)
             self.assertEqual(text_translator.repair_english_word_spacing(phrase), phrase)
-            self.assertEqual(gemini_translator.clean_comic_dialogue_text(phrase), phrase)
 
         self.assertEqual(text_translator.clean_comic_dialogue_text("WHYP"), "WHY?")
         self.assertEqual(text_translator.clean_comic_dialogue_text("WHY P"), "WHY?")
         self.assertEqual(text_translator.clean_comic_dialogue_text("WHAT ARE YOU DOING /"), "WHAT ARE YOU DOING?")
         self.assertEqual(text_translator.normalize_ocr_language(""), "auto")
         self.assertEqual(text_translator.translation_language_code("zh-TW"), "zh-TW")
-
-    def test_deepl_removes_hardcoded_mithiki_and_book_mode_skips_colloquialise(self):
-        sample = "Он познакомился с народными традициями 1990s."
-        self.assertEqual(deepl_translator.colloquialise_manga_text(sample, "ru"), sample)
-
-        mock_resp = MagicMock()
-        mock_resp.read.return_value = json.dumps({"translations": [{"text": "Осуществлять в соответствии с 1990s."}]}).encode("utf-8")
-        mock_resp.__enter__.return_value = mock_resp
-        with patch("urllib.request.urlopen", return_value=mock_resp):
-            res = deepl_translator.translate_dialogues_with_deepl(
-                ["Carry out according to 1990s."], "ru", api_key="k:fx", document_mode="book"
-            )
-        self.assertEqual(res, ["Осуществлять в соответствии с 1990s."])
-
-    def test_failed_translations_never_return_original_text(self):
-        with patch.dict(os.environ, {"DEEPL_API_KEY": "", "DEEPL_API_KEY_FILE": "", "MANGA_USE_MYMEMORY_FALLBACK": "false"}), patch.object(
-            text_translator, "translate_text", return_value=None
-        ):
-            batch_res = text_translator.translate_batch(["Hello", "World"], "uz", "en")
-        self.assertEqual(batch_res, [None, None])
-
-        gemini_translator._gemini_rate_limited_until = 0.0
-        with patch("urllib.request.urlopen", side_effect=urllib.error.HTTPError("u", 500, "err", {}, None)), patch.object(
-            text_translator, "translate_text", return_value=None
-        ):
-            gem_res = gemini_translator.translate_dialogues_with_gemini(
-                ["STOP", "RUN"], "uz", "en", api_key="key1"
-            )
-        self.assertIsNone(gem_res)
-
-    def test_gemini_fences_unbracketed_keys_system_instruction_and_sfx(self):
-        self.assertFalse(gemini_translator.is_sfx_word("Nooo!!"))
-        self.assertFalse(gemini_translator.is_sfx_word("Whaaat?!"))
-        self.assertTrue(gemini_translator.is_sfx_word("BOOM"))
-
-        captured = {}
-
-        def fake_urlopen(req, timeout=None):
-            captured["payload"] = json.loads(req.data.decode("utf-8"))
-            resp = MagicMock()
-            resp.__enter__.return_value = resp
-            resp.read.return_value = json.dumps(
-                {
-                    "candidates": [
-                        {
-                            "content": {
-                                "parts": [
-                                    {
-                                        "text": "```json\n{\"b_1\": \"TO'XTA\", \"b_2\": \"YUGUR\"}\n```"
-                                    }
-                                ]
-                            }
-                        }
-                    ]
-                }
-            ).encode("utf-8")
-            return resp
-
-        gemini_translator._gemini_rate_limited_until = 0.0
-        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
-            res = gemini_translator.translate_dialogues_with_gemini(
-                ["STOP", "RUN"],
-                "ar",
-                "en",
-                api_key="key_abc",
-                block_ids=["b_1", "b_2"],
-                return_dict=True,
-                chapter_context="X" * 5000,
-            )
-        self.assertEqual(res, {"b_1": "TO'XTA", "b_2": "YUGUR"})
-        self.assertIn("systemInstruction", captured["payload"])
-        sys_txt = captured["payload"]["systemInstruction"]["parts"][0]["text"]
-        self.assertIn("Arabic", sys_txt)
-        self.assertLess(len(sys_txt), 8000)
-
-    def test_mymemory_rejects_error_strings(self):
-        mock_resp = MagicMock()
-        mock_resp.read.return_value = json.dumps(
-            {
-                "responseStatus": 200,
-                "responseData": {"translatedText": "QUERY LENGTH LIMIT EXCEEDED. MAX ALLOWED QUERY : 500 CHARS"},
-            }
-        ).encode("utf-8")
-        mock_resp.__enter__.return_value = mock_resp
-
-        with patch.dict(os.environ, {"MANGA_USE_MYMEMORY_FALLBACK": "true", "DEEPL_API_KEY": "", "DEEPL_API_KEY_FILE": ""}), patch.object(
-            text_translator, "_google_blocked_until", time.monotonic() + 60.0
-        ), patch("urllib.request.urlopen", return_value=mock_resp):
-            res = text_translator.translate_text("Hello world", "uz", "en")
-        self.assertIsNone(res)
 
     def test_audit_ml_cleaning_geometry_ocr_and_typesetting(self):
         import importlib
@@ -604,63 +496,6 @@ class TranslatorAndParserTests(unittest.TestCase):
             res_img, res_mask, _ = cleaner.clean_page(canvas, extra_mask=extra_small)
             self.assertEqual(res_img.size, (200, 150))
             self.assertEqual(np.asarray(res_mask).shape, (150, 200))
-
-        # 8. Gemini single_rl breaks & activates cooldown, and /set-gemini-key writes atomically
-        gemini_translator._gemini_rate_limited_until = 0.0
-        rl_calls = []
-
-        def fake_rl_urlopen(req, timeout=20):
-            payload = json.loads(req.data.decode("utf-8"))["contents"][0]["parts"][0]["text"]
-            rl_calls.append(payload)
-            if "[0]" in payload and "[1]" in payload:
-                resp = MagicMock()
-                resp.__enter__.return_value = resp
-                resp.read.return_value = json.dumps({"candidates": [{"content": {"parts": [{"text": json.dumps({"[0]": "Ok"})}]}}]}).encode("utf-8")
-                return resp
-            raise urllib.error.HTTPError("u", 429, "rate limit", {}, None)
-
-        with patch("urllib.request.urlopen", side_effect=fake_rl_urlopen), patch("time.sleep"):
-            g_res = gemini_translator.translate_dialogues_with_gemini(
-                ["Hello", "World", "Skip"],
-                "uz",
-                "en",
-                api_key="rl_test_key",
-                block_ids=["0", "1", "2"],
-                return_dict=True,
-                fallback_translator=lambda *a, **kw: "fallback",
-            )
-        self.assertEqual(g_res.get("0"), "Ok")
-        self.assertEqual(g_res.get("1"), "fallback")
-        self.assertEqual(g_res.get("2"), "fallback")
-        assert all("[2]" not in call_p or "[0]" in call_p for call_p in rl_calls)
-        self.assertGreater(gemini_translator._gemini_rate_limited_until, 0.0)
-        gemini_translator._gemini_rate_limited_until = 0.0
-
-        # 11. MANGA_TRANSLATION_TIMEOUT_SECONDS parsed in text_translator
-        with patch.dict(os.environ, {"MANGA_TRANSLATION_TIMEOUT_SECONDS": "12"}):
-            importlib.reload(text_translator)
-            self.assertEqual(text_translator.TRANSLATION_TIMEOUT_SECONDS, 12.0)
-        importlib.reload(text_translator)
-
-        # 12. /set-gemini-key writes atomically before mutating os.environ & calls volume commit hook
-        import main as server_main
-        with tempfile.TemporaryDirectory() as key_dir:
-            key_path = Path(key_dir) / "gemini_key.txt"
-            with patch.dict(os.environ, {"GEMINI_API_KEY": "old_key", "GEMINI_API_KEY_FILE": str(key_path)}), patch.object(
-                server_main, "SERVER_API_KEY", "srv_secret"
-            ), patch("main._commit_modal_data_volume") as mock_commit:
-                client = TestClient(server_main.app)
-                with patch("os.replace", side_effect=OSError("disk full")):
-                    r_fail = client.post("/set-gemini-key", data={"key": "new_key"}, headers={"X-API-Key": "srv_secret"})
-                self.assertEqual(r_fail.status_code, 500)
-                self.assertEqual(os.environ["GEMINI_API_KEY"], "old_key")
-                mock_commit.assert_not_called()
-
-                r_ok = client.post("/set-gemini-key", data={"key": "new_key_ok"}, headers={"X-API-Key": "srv_secret"})
-                self.assertEqual(r_ok.status_code, 200)
-                self.assertEqual(os.environ["GEMINI_API_KEY"], "new_key_ok")
-                self.assertEqual(key_path.read_text(encoding="utf-8"), "new_key_ok")
-                mock_commit.assert_called_once()
 
 
 if __name__ == "__main__":

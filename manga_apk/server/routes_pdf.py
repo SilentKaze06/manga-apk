@@ -104,16 +104,6 @@ def verify_api_key(x_api_key: Optional[str] = Header(default=None)):
         raise HTTPException(status_code=401, detail="Server API kaliti notöğri yoki kiritilmagan.")
 
 
-def resolve_gemini_api_key(gemini_api_key: Optional[str] = None, x_gemini_api_key: Optional[str] = None) -> Optional[str]:
-    try:
-        import main
-        if hasattr(main, "resolve_gemini_api_key"):
-            return main.resolve_gemini_api_key(gemini_api_key, x_gemini_api_key)
-    except Exception:
-        pass
-    return (gemini_api_key or "").strip() or (x_gemini_api_key or "").strip() or os.environ.get("GEMINI_API_KEY", "").strip() or None
-
-
 def get_manga_pipeline():
     import main
     return main.get_manga_pipeline()
@@ -485,7 +475,6 @@ def ocr_pdf_page(
     page_index: int = 0,
     job_dir: Optional[Path] = None,
     target_lang: Optional[str] = None,
-    use_gemini: bool = False,
 ) -> dict:
     """
     Renders one PDF page and runs either:
@@ -518,7 +507,7 @@ def ocr_pdf_page(
             try:
                 pipe = get_manga_pipeline()
                 pipe_lang = "en" if normalized_lang in PDF_LATIN_OCR_LANGS else normalized_lang
-                desired_target = None if use_gemini else target_lang
+                desired_target = target_lang
                 try:
                     sig_p = inspect.signature(pipe.process_page).parameters
                 except (TypeError, ValueError):
@@ -608,7 +597,7 @@ def ocr_pdf_page(
                         "cleaned": bool(cleaned_img is not None and (d.get("bubble_id") in cleaned_ids)),
                     }
                     trans_val = (d.get("translation") or d.get("translated_text") or "").strip()
-                    if trans_val and not use_gemini:
+                    if trans_val:
                         blk_dict["translated"] = trans_val
                     blocks.append(blk_dict)
 
@@ -745,8 +734,6 @@ async def submit_pdf_translation(
     source_lang: str = Form("auto"),
     target_lang: str = Form("uz"),
     output_mode: str = Form("translated"),
-    gemini_api_key: Optional[str] = Form(None),
-    x_gemini_api_key: Optional[str] = Header(None),
     _authorized: None = Depends(verify_api_key),
 ):
     """Queue book OCR/reflow or comic page/bubble translation and return a persistent job id."""
@@ -768,7 +755,6 @@ async def submit_pdf_translation(
             raise PdfJobError("PDFda tanlanadigan matn yoki OCR qilinadigan sahifa tasviri topilmadi.")
         if output_mode not in {"translated", "bilingual"}:
             raise PdfJobError("PDF natija turi 'translated' yoki 'bilingual' bölişi kerak.")
-        effective_gemini_key = resolve_gemini_api_key(gemini_api_key, x_gemini_api_key)
         try:
             resume_pdf_jobs()
         except Exception as exc:
@@ -781,7 +767,6 @@ async def submit_pdf_translation(
             output_mode=output_mode,
             page_count=summary["page_count"],
             document_mode=document_mode,
-            gemini_api_key=effective_gemini_key,
         )
         return {
             **job,
@@ -875,13 +860,10 @@ def resume_pdf_translation(
     job_id: str,
     _authorized: None = Depends(verify_api_key),
     _job_token: None = Depends(verify_pdf_job_token),
-    x_gemini_api_key: Optional[str] = Header(default=None),
 ):
     verify_pdf_enabled()
     try:
-        header_key = x_gemini_api_key if isinstance(x_gemini_api_key, str) else None
-        effective_gemini_key = resolve_gemini_api_key(None, header_key)
-        return pdf_job_manager.resume(job_id, gemini_api_key=effective_gemini_key)
+        return pdf_job_manager.resume(job_id)
     except PdfQueueFullError as exc:
         raise HTTPException(status_code=429, detail=str(exc), headers={"Retry-After": "30"}) from exc
     except PdfJobError as exc:

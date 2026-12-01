@@ -99,6 +99,6 @@ When the user configures or selects remote translation processing (such as the M
 Screen Translator values user privacy and provides full transparency regarding data collection and processing:
 1. On-Screen Capture: Screen capture occurs strictly on-demand when explicitly triggered by the user via the floating action bubble. No continuous recording or background screen capture occurs.
 2. On-Device Processing by Default: By default, OCR text recognition is executed directly on the user's device using Google ML Kit.
-3. Remote Server Translation (Modal / Custom Server): If the user chooses to use the Manga OCR server (e.g. hosted on Modal.com) or remote translation APIs (DeepL, LibreTranslate, MyMemory), selected text snippets or cropped dialogue images/PDFs are sent securely via HTTPS solely for translation execution. Data is never repurposed, monetized, or shared with advertisers.
+3. Remote Server Translation (Modal / Custom Server): When the user configures a translation server, selected text, cropped dialogue images, or PDF pages are sent to that server over HTTPS for OCR and translation with its locally loaded Qwen model. Translation text is not sent to third-party translation APIs.
 4. Local History Caching: Translated items and preview snapshots are stored privately on local device storage (history_images), excluded from cloud backups, and can be deleted by the user at any time.
 ```

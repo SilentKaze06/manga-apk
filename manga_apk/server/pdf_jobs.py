@@ -409,7 +409,6 @@ def translate_pdf_file(
     cancel_event: threading.Event,
     ocr_page: Optional[Callable] = None,
     document_mode: str = "book",
-    gemini_api_key: Optional[str] = None,
 ) -> None:
     """Translate native-text and scanned book pages, caching each completed page for restart/resume."""
     try:
@@ -494,8 +493,6 @@ def translate_pdf_file(
                 if ocr_page is None:
                     raise PdfJobError("Skan PDF uçun OCR xizmati ulanmagan.")
                 page_result["ocr_attempted"] = True
-                from gemini_translator import _get_api_key as _get_gemini_api_key
-                _pre_gem_key = _get_gemini_api_key(gemini_api_key)
                 try:
                     sig_ocr = inspect.signature(ocr_page).parameters
                 except (TypeError, ValueError):
@@ -507,8 +504,6 @@ def translate_pdf_file(
                     ocr_kwargs["job_dir"] = page_cache_path.parent
                 if "target_lang" in sig_ocr:
                     ocr_kwargs["target_lang"] = target_lang
-                if "use_gemini" in sig_ocr:
-                    ocr_kwargs["use_gemini"] = bool(_pre_gem_key)
                 if ocr_kwargs:
                     ocr_result = ocr_page(page, effective_source_lang, document_mode, **ocr_kwargs)
                 else:
@@ -568,102 +563,19 @@ def translate_pdf_file(
         else:
             source_chunks = _split_page_blocks(blocks)
 
-        # Attempt High-Context Batch Translation with Gemini or fallback
-        gemini_translations = None
-        from gemini_translator import _get_api_key as _get_gemini_api_key
-        effective_gemini_key = _get_gemini_api_key(gemini_api_key)
-        if effective_gemini_key and source_chunks:
-            try:
-                from gemini_translator import translate_dialogues_with_gemini
-                chunk_texts = [c["text"] for c in source_chunks]
-                chunk_bids = []
-                seen_bids = set()
-                for i, c in enumerate(source_chunks):
-                    raw_bid = str(c.get("block_id") or f"b_{i+1}")
-                    bid = raw_bid
-                    if bid in seen_bids:
-                        counter = i + 1
-                        while f"{raw_bid}_{counter}" in seen_bids:
-                            counter += 1
-                        bid = f"{raw_bid}_{counter}"
-                    seen_bids.add(bid)
-                    c["block_id"] = bid
-                    chunk_bids.append(bid)
-
-                # Construct inter-page context and chapter glossary
-                prev_dialogues = []
-                if page_index > 0:
-                    with cache_lock:
-                        prev_page = cached_pages.get(str(page_index - 1))
-                    if prev_page and isinstance(prev_page, dict):
-                        prev_blocks = prev_page.get("blocks", [])
-                        if isinstance(prev_blocks, list):
-                            for b in prev_blocks:
-                                if isinstance(b, dict):
-                                    orig = str(b.get("original", "")).strip()
-                                    trans = str(b.get("translated", "")).strip()
-                                    if orig and trans:
-                                        prev_dialogues.append(f"{orig} -> {trans}")
-                                    elif orig:
-                                        prev_dialogues.append(orig)
-                            prev_dialogues = prev_dialogues[-3:]
-
-                glossary = None
-                with cache_lock:
-                    if isinstance(cached_pages, dict) and "glossary" in cached_pages:
-                        glossary = copy.deepcopy(cached_pages["glossary"])
-                if glossary is None:
-                    glossary_file = page_cache_path.parent / "glossary.json"
-                    if glossary_file.is_file():
-                        try:
-                            glossary = json.loads(glossary_file.read_text(encoding="utf-8"))
-                        except Exception:
-                            glossary = None
-
-                context_parts = []
-                if prev_dialogues:
-                    context_parts.append("Previous page context:\n" + "\n".join(prev_dialogues))
-                if glossary:
-                    if isinstance(glossary, dict):
-                        glossary_str = "\n".join(f"{k}: {v}" for k, v in glossary.items())
-                        context_parts.append(f"Chapter glossary:\n{glossary_str}")
-                    elif isinstance(glossary, list):
-                        context_parts.append("Chapter glossary:\n" + "\n".join(str(g) for g in glossary))
-                    else:
-                        context_parts.append(f"Chapter glossary:\n{glossary}")
-                chapter_context = "\n\n".join(context_parts) if context_parts else None
-
-                try:
-                    gemini_translations = translate_dialogues_with_gemini(
-                        chunk_texts, target_lang, page_source_lang,
-                        api_key=effective_gemini_key, chapter_context=chapter_context,
-                        block_ids=chunk_bids, return_dict=True,
-                        fallback_translator=translate_text,
-                        document_mode=document_mode,
-                        cancel_event=stop_event,
-                    )
-                except TypeError:
-                    gemini_translations = translate_dialogues_with_gemini(
-                        chunk_texts, target_lang, page_source_lang,
-                        api_key=effective_gemini_key, chapter_context=chapter_context
-                    )
-            except InterruptedError:
-                raise
-            except Exception as e:
-                logger.debug("Gemini batch tarjima xatosi: %s", e)
-
-        # Fast batch fallback for missing blocks using translate_batch (only when default translate_text is used)
+        batch_translations = None
+        legacy_translation_key = None
         from text_translator import translate_text as _default_translate_text
         is_default_tx = (translate_text is _default_translate_text or getattr(translate_text, "__name__", "") == "translate_text")
         missing_indices = []
         for idx, source_chunk in enumerate(source_chunks):
             bid = str(source_chunk.get("block_id") or f"b_{idx+1}")
             trans_val = None
-            if isinstance(gemini_translations, dict):
-                trans_val = gemini_translations.get(bid) or gemini_translations.get(f"[{bid}]")
-            elif isinstance(gemini_translations, list) and idx < len(gemini_translations) and gemini_translations[idx]:
-                trans_val = gemini_translations[idx]
-            elif not effective_gemini_key and is_default_tx and isinstance(source_chunk.get("translated"), str) and source_chunk["translated"].strip():
+            if isinstance(batch_translations, dict):
+                trans_val = batch_translations.get(bid) or batch_translations.get(f"[{bid}]")
+            elif isinstance(batch_translations, list) and idx < len(batch_translations) and batch_translations[idx]:
+                trans_val = batch_translations[idx]
+            elif is_default_tx and isinstance(source_chunk.get("translated"), str) and source_chunk["translated"].strip():
                 trans_val = source_chunk["translated"].strip()
             if not trans_val:
                 missing_indices.append(idx)
@@ -678,18 +590,18 @@ def translate_pdf_file(
                     cancel_event=stop_event,
                     document_mode=document_mode,
                 )
-                if gemini_translations is None:
-                    gemini_translations = {}
-                elif isinstance(gemini_translations, list):
-                    gemini_translations = {
-                        str(source_chunks[i].get("block_id") or f"b_{i+1}"): gemini_translations[i]
-                        for i in range(len(gemini_translations)) if gemini_translations[i]
+                if batch_translations is None:
+                    batch_translations = {}
+                elif isinstance(batch_translations, list):
+                    batch_translations = {
+                        str(source_chunks[i].get("block_id") or f"b_{i+1}"): batch_translations[i]
+                        for i in range(len(batch_translations)) if batch_translations[i]
                     }
-                if isinstance(gemini_translations, dict):
+                if isinstance(batch_translations, dict):
                     for i_pos, idx in enumerate(missing_indices):
                         if i_pos < len(batch_res) and batch_res[i_pos]:
                             bid = str(source_chunks[idx].get("block_id") or f"b_{idx+1}")
-                            gemini_translations[bid] = batch_res[i_pos]
+                            batch_translations[bid] = batch_res[i_pos]
             except InterruptedError:
                 raise
             except Exception as b_exc:
@@ -700,11 +612,11 @@ def translate_pdf_file(
                 raise InterruptedError("Vazifa foydalanuvçi tomonidan töxtatildi.")
             translated = None
             bid = str(source_chunk.get("block_id") or f"b_{idx+1}")
-            if isinstance(gemini_translations, dict):
-                translated = gemini_translations.get(bid) or gemini_translations.get(f"[{bid}]")
-            elif isinstance(gemini_translations, list) and idx < len(gemini_translations) and gemini_translations[idx]:
-                translated = gemini_translations[idx]
-            elif not effective_gemini_key and is_default_tx and isinstance(source_chunk.get("translated"), str) and source_chunk["translated"].strip():
+            if isinstance(batch_translations, dict):
+                translated = batch_translations.get(bid) or batch_translations.get(f"[{bid}]")
+            elif isinstance(batch_translations, list) and idx < len(batch_translations) and batch_translations[idx]:
+                translated = batch_translations[idx]
+            elif is_default_tx and isinstance(source_chunk.get("translated"), str) and source_chunk["translated"].strip():
                 translated = source_chunk["translated"].strip()
             if not translated:
                 try:
@@ -803,7 +715,6 @@ class PdfJobManager:
         self._stopping = False
         self._correction_locks: dict[str, threading.RLock] = {}
         self._job_write_locks: dict[str, threading.Lock] = {}
-        self._api_keys: dict[str, str] = {}
         self._submitted_jobs: set[str] = set()
         self._load_existing_jobs()
         self._cleanup_expired(force=True)
@@ -881,7 +792,6 @@ class PdfJobManager:
                         shutil.rmtree(job_dir)
                     self._jobs.pop(job_id, None)
                     self._events.pop(job_id, None)
-                    self._api_keys.pop(job_id, None)
                     self._correction_locks.pop(job_id, None)
                     self._job_write_locks.pop(job_id, None)
                     self._submitted_jobs.discard(job_id)
@@ -933,18 +843,17 @@ class PdfJobManager:
         output_mode: str,
         page_count: int,
         document_mode: str = "book",
-        gemini_api_key: Optional[str] = None,
     ) -> dict:
         self._cleanup_expired()
         with self._lock:
             self._check_queue_capacity()
-        return self._create_job_locked(pdf_bytes, filename, source_lang, target_lang, output_mode, page_count, document_mode, gemini_api_key)
+        return self._create_job_locked(pdf_bytes, filename, source_lang, target_lang, output_mode, page_count, document_mode)
 
     def _check_queue_capacity(self):
         if sum(job.get("status") in {"queued", "processing"} for job in self._jobs.values()) >= self._max_pending_jobs:
             raise PdfQueueFullError("PDF navbati tölgan. Birozdan söng qayta urinib köring.")
 
-    def _create_job_locked(self, pdf_bytes, filename, source_lang, target_lang, output_mode, page_count, document_mode, gemini_api_key=None):
+    def _create_job_locked(self, pdf_bytes, filename, source_lang, target_lang, output_mode, page_count, document_mode):
         job_id = str(uuid.uuid4())
         job_token = secrets.token_urlsafe(32)
         job_dir = self._job_dir(job_id)
@@ -982,8 +891,6 @@ class PdfJobManager:
         try:
             with self._lock:
                 self._check_queue_capacity()
-                if gemini_api_key:
-                    self._api_keys[job_id] = str(gemini_api_key).strip()
                 self._jobs[job_id] = metadata
                 self._events[job_id] = threading.Event()
                 if self._translate_text is not None:
@@ -1059,7 +966,6 @@ class PdfJobManager:
                     progress_callback=report_progress,
                     cancel_event=cancel_event,
                     document_mode=snapshot.get("document_mode", "book"),
-                    gemini_api_key=self._api_keys.get(job_id),
                 )
                 if cancel_event.is_set():
                     self._update(job_id, discard_submitted=True, status="queued" if self._stopping else "canceled", message="Vazifa töxtatildi.")
@@ -1202,7 +1108,6 @@ class PdfJobManager:
                 progress_callback=lambda *_args: None,
                 cancel_event=threading.Event(),
                 document_mode=job.get("document_mode", "book"),
-                gemini_api_key=self._api_keys.get(job_id),
             )
             os.replace(updated_output_path, output_path)
             os.replace(updated_cache_path, cache_path)
@@ -1262,7 +1167,7 @@ class PdfJobManager:
         self._write_metadata(job_id)
         return self.public_job(job_id)
 
-    def resume(self, job_id: str, gemini_api_key: Optional[str] = None) -> dict:
+    def resume(self, job_id: str) -> dict:
         should_submit = False
         with self._lock:
             self._get_job(job_id)
@@ -1272,20 +1177,6 @@ class PdfJobManager:
             if job.get("status") not in {"failed", "canceled"}:
                 raise PdfJobError("Faqat xato bergan yoki töxtatilgan vazifani davom ettiriş mumkin.")
             self._check_queue_capacity()
-
-            if gemini_api_key and str(gemini_api_key).strip():
-                self._api_keys[job_id] = str(gemini_api_key).strip()
-                job.pop("warning", None)
-            elif not self._api_keys.get(job_id):
-                from gemini_translator import _get_api_key as _resolve_gemini_key
-                fallback_key = _resolve_gemini_key()
-                if fallback_key:
-                    self._api_keys[job_id] = fallback_key
-                    job.pop("warning", None)
-                else:
-                    warning_msg = "Gemini API kaliti topilmadi; tarjima cheklangan rejimda davom ettiriladi."
-                    logger.warning("PDF vazifasini davom ettirishda GEMINI_API_KEY topilmadi (%s)", job_id)
-                    job["warning"] = warning_msg
 
             job.update(status="queued", message="Qayta navbatga qöyildi.", error=None, updated_at=time.time())
             self._events[job_id] = threading.Event()

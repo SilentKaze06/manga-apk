@@ -244,7 +244,6 @@ image = (
     timeout=1800,
     scaledown_window=600,
     max_containers=int(os.environ.get("MODAL_MAX_CONTAINERS", "2")),
-    secrets=[modal.Secret.from_name("manga-translator-secrets")],
 )
 @modal.asgi_app()
 def fastapi_app():
@@ -295,10 +294,7 @@ def fastapi_app():
     os.environ.setdefault("MANGA_ML_DIR", "/root/server/ml")
     os.environ.setdefault("MANGA_USE_HEAVY_MODELS", "true")
     os.environ.setdefault("MANGA_USE_FP16", "1")
-    os.environ.setdefault("MANGA_USE_MYMEMORY_FALLBACK", "true")
     os.environ.setdefault("PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION", "python")
-    os.environ.setdefault("GEMINI_API_KEY_FILE", "/data/gemini_api_key.txt")
-
     if "/root/server" not in sys.path:
         sys.path.insert(0, "/root/server")
     if "/root/server/ml" not in sys.path:
@@ -371,7 +367,6 @@ def test_detect(image: str, out: str = "debug_detect.png"):
     scaledown_window=600,
     max_containers=int(os.environ.get("MODAL_MAX_CONTAINERS", "2")),
     volumes={"/data": volume},
-    secrets=[modal.Secret.from_name("manga-translator-secrets")],
 )
 async def translate_page_remote(image_bytes: bytes, target_lang: str = "uz", lang: str = "auto") -> bytes:
     """

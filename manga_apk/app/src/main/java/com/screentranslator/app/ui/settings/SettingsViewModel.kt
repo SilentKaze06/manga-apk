@@ -4,7 +4,6 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.screentranslator.app.data.model.TargetLanguage
-import com.screentranslator.app.data.model.TranslationEngineType
 import com.screentranslator.app.data.model.TranslationHistoryEntry
 import com.screentranslator.app.data.model.PdfJobReference
 import com.screentranslator.app.data.preferences.PdfJobRepository
@@ -105,24 +104,12 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
      * Saves all API/engine settings at once (engine type + API keys + Manga server).
      * Called only when user presses the explicit "Saqlash" button.
      */
-    fun saveApiSettings(
-        engineType: TranslationEngineType,
-        deeplApiKey: String,
-        libreTranslateUrl: String,
-        libreTranslateApiKey: String,
-        mangaServerUrl: String = UserPreferencesRepository.defaultMangaServerUrl(),
-        useMangaServer: Boolean = false,
-        mangaServerApiKey: String = ""
-    ) {
+    fun saveApiSettings(mangaServerUrl: String, useMangaServer: Boolean, mangaServerApiKey: String) {
         viewModelScope.launch {
-            preferencesRepository.updateEngineType(engineType)
-            preferencesRepository.updateDeeplApiKey(deeplApiKey)
-            preferencesRepository.updateLibreTranslateSettings(libreTranslateUrl, libreTranslateApiKey)
             preferencesRepository.updateMangaServerSettings(mangaServerUrl, useMangaServer, mangaServerApiKey)
             _apiSaveSuccess.value = true
         }
     }
-
     fun updateMangaServerSettings(url: String, enabled: Boolean, apiKey: String? = null) {
         viewModelScope.launch {
             preferencesRepository.updateMangaServerSettings(url, enabled, apiKey)

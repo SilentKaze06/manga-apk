@@ -22,10 +22,6 @@ except Exception:
 os.environ.setdefault("PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION", "python")
 import threading
 import time
-import html
-from html.parser import HTMLParser
-import urllib.parse
-import urllib.request
 import re
 import unicodedata
 from typing import Optional, List, Dict, Any, Tuple
@@ -109,52 +105,7 @@ _manga_pipeline_error = None
 _manga_cleaner = None
 _model_lock = threading.RLock()
 _cleaner_lock = threading.RLock()
-_gemini_key_lock = threading.Lock()
 _translation_semaphore = None
-
-
-def _get_writable_gemini_key_file() -> Path:
-    env_file = os.environ.get("GEMINI_API_KEY_FILE")
-    if env_file is not None and env_file.strip():
-        return Path(env_file.strip())
-    data_dir = Path("/data")
-    if data_dir.is_dir() and os.access(str(data_dir), os.W_OK):
-        return data_dir / "gemini_api_key.txt"
-    return Path(__file__).resolve().parent / "gemini_api_key.txt"
-
-
-def resolve_gemini_api_key(
-    gemini_api_key: Optional[str] = None,
-    x_gemini_api_key: Optional[str] = None,
-) -> Optional[str]:
-    """Resolves Gemini API key with priority: Form param > Header > Environment > Persistent settings file."""
-    if gemini_api_key and isinstance(gemini_api_key, str) and gemini_api_key.strip():
-        return gemini_api_key.strip()
-    if x_gemini_api_key and isinstance(x_gemini_api_key, str) and x_gemini_api_key.strip():
-        return x_gemini_api_key.strip()
-    env_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if env_key:
-        return env_key
-    env_file = os.environ.get("GEMINI_API_KEY_FILE")
-    if env_file is not None:
-        candidate_files = [env_file.strip()] if env_file.strip() else []
-    else:
-        candidate_files = [
-            str(Path(__file__).resolve().parent / "gemini_api_key.txt"),
-            "/data/gemini_api_key.txt",
-            "/var/lib/manga/gemini_api_key.txt",
-        ]
-    for key_path in candidate_files:
-        if key_path and os.path.exists(key_path):
-            try:
-                with open(key_path, "r", encoding="utf-8") as f:
-                    c = f.read().strip()
-                    if c:
-                        return c
-            except Exception as kerr:
-                logger.debug("Gemini key file read error (%s): %s", key_path, kerr)
-    return None
-
 
 def get_manga_pipeline():
     """Lazy-load MangaTranslationPipeline (ComicTextDetector, Qwen3.5-9B, MangaTextCleaner, SimpleLaMa)."""
@@ -183,7 +134,6 @@ def get_manga_pipeline():
                 raise HTTPException(status_code=500, detail="Manga AI modelini yuklab bölmadi.")
         return _manga_pipeline
 
-
 def get_manga_cleaner():
     """Lazy-load and cache shared singleton instance of MangaTextCleaner with module-level locking."""
     global _manga_cleaner
@@ -198,7 +148,6 @@ def get_manga_cleaner():
             _manga_cleaner = MangaTextCleaner()
         return _manga_cleaner
 
-
 PDF_LATIN_OCR_LANGS = {"fr", "de", "es", "pt", "it", "tr", "nl", "pl", "uz"}
 PDF_OCR_MODEL_LANGS = {
     "ja": "japan", "ko": "korean", "zh": "ch", "en": "en", "ru": "ru",
@@ -207,7 +156,6 @@ PDF_OCR_MODEL_LANGS = {
 PDF_SOURCE_LANGUAGES = ("auto", "en", "ru", "fr", "de", "es", "pt", "it", "tr", "nl", "pl", "uz", "ja", "ko", "zh")
 PDF_TARGET_LANGUAGES = tuple(code for code in PDF_SOURCE_LANGUAGES if code != "auto") + ("ar",)
 
-
 def verify_api_key(x_api_key: Optional[str] = Header(default=None)):
     """Require a configured key on translation endpoints when deployed."""
     if not SERVER_API_KEY and not ALLOW_UNAUTHENTICATED:
@@ -215,17 +163,14 @@ def verify_api_key(x_api_key: Optional[str] = Header(default=None)):
     if SERVER_API_KEY and (not x_api_key or not hmac.compare_digest(x_api_key.encode("utf-8"), SERVER_API_KEY.encode("utf-8"))):
         raise HTTPException(status_code=401, detail="Server API kaliti notöğri yoki kiritilmagan.")
 
-
 def verify_pdf_job_token(job_id: str, x_pdf_job_token: Optional[str] = Header(default=None)):
     verify_pdf_enabled()
     if not pdf_job_manager.verify_job_token(job_id, x_pdf_job_token):
         raise HTTPException(status_code=401, detail="PDF vazifasi kaliti notöğri yoki kiritilmagan.")
 
-
 def verify_pdf_enabled():
     if not PDF_ENABLED:
         raise HTTPException(status_code=503, detail="Bu serverda PDF tarjimasi öçirilgan: doimiy vazifa saqlaş tizimi kerak. PDF uçun lokal yoki doimiy diskli serverdan foydalaning.")
-
 
 def resume_pdf_jobs():
     global SERVER_API_KEY
@@ -233,13 +178,10 @@ def resume_pdf_jobs():
     if PDF_ENABLED and (current_key or ALLOW_UNAUTHENTICATED):
         pdf_job_manager.start_pending(translate_text, ocr_pdf_page)
 
-
 def stop_pdf_job_worker():
     pdf_job_manager.shutdown()
 
-
 _preload_started = False
-
 
 def preload_heavy_models_async():
     """Eagerly pre-load heavy deep learning models into memory on container startup."""
@@ -273,9 +215,7 @@ async def lifespan(app: FastAPI):
 
 app.router.lifespan_context = lifespan
 
-
 from text_translator import normalize_ocr_language, translation_language_code
-
 
 def decode_image(image_bytes: bytes) -> Image.Image:
     if not image_bytes:
@@ -296,13 +236,11 @@ def decode_image(image_bytes: bytes) -> Image.Image:
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Rasmni öqib bölmadi: {exc}") from exc
 
-
 async def read_image_upload(file: UploadFile):
     image_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
     if len(image_bytes) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail=f"Rasm fayli {MAX_UPLOAD_BYTES // (1024 * 1024)} MB dan oşmasligi kerak.")
     return image_bytes, await run_in_threadpool(decode_image, image_bytes)
-
 
 def get_qwen_vl_engine():
     """Lazy-load shared Qwen3.5-9B 4-bit VL engine when weights & CUDA are available."""
@@ -317,7 +255,6 @@ def get_qwen_vl_engine():
         logger.debug("QwenVLEngine unavailable: %s", exc)
         return None
 
-
 def get_comic_detector():
     """Lazy-load shared ComicTextDetector when weights are available."""
     try:
@@ -330,7 +267,6 @@ def get_comic_detector():
     except Exception as exc:
         logger.debug("ComicTextDetector unavailable: %s", exc)
         return None
-
 
 def _group_vertical_manga_lines(lines: list[dict]) -> list[dict]:
     """Join nearby vertical Japanese OCR columns, usually one speech bubble."""
@@ -366,7 +302,6 @@ def _group_vertical_manga_lines(lines: list[dict]) -> list[dict]:
         })
     return sorted(merged, key=lambda item: (item["top"], -item["right"]))
 
-
 # OCR text processing and translation engines extracted to text_translator.py and routes_pdf.py
 from text_translator import (
     normalize_ocr_language,
@@ -377,10 +312,6 @@ from text_translator import (
     clean_comic_dialogue_text,
     _join_dialogue_lines,
     merge_horizontal_ocr_lines,
-    _GoogleResultParser,
-    TRANSLATION_TIMEOUT_SECONDS,
-    _google_blocked_until,
-    _google_block_lock,
     translate_text,
     translate_batch,
 )
@@ -408,58 +339,6 @@ def _commit_modal_data_volume(key_file: Path) -> None:
     except Exception as exc:
         logger.warning("Modal volume commit ogohlantirishi: %s", exc)
 
-
-@app.post("/set-gemini-key")
-def set_gemini_key(
-    key: str = Form(...),
-    _authorized: None = Depends(verify_api_key),
-):
-    """Save Google AI Studio Gemini API key to persistent server storage."""
-    clean_key = key.strip()
-    if not clean_key:
-        raise HTTPException(status_code=400, detail="Gemini API kaliti böş bölmasligi kerak.")
-    with _gemini_key_lock:
-        key_file = _get_writable_gemini_key_file()
-        tmp_path = None
-        try:
-            key_file.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = key_file.with_name(f".{key_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-            if tmp_path.exists():
-                tmp_path.unlink()
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-            mode = 0o600
-            fd = os.open(str(tmp_path), flags, mode)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(clean_key)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_path, key_file)
-            os.environ["GEMINI_API_KEY"] = clean_key
-            _commit_modal_data_volume(key_file)
-        except Exception as exc:
-            if tmp_path is not None:
-                try:
-                    if tmp_path.exists():
-                        tmp_path.unlink()
-                except OSError:
-                    pass
-            logger.error("Gemini API kalitini saqlaşda xatolik: %s", exc)
-            raise HTTPException(status_code=500, detail="Gemini API kalitini saqlashda xatolik yuz berdi.")
-    return {
-        "status": "success",
-        "message": "Google AI Studio (Gemini) API kaliti muvaffaqiyatli saqlandi. Komikslar endi Gemini orqali kontekstli tarjima qilinadi."
-    }
-
-@app.get("/gemini-status")
-def gemini_status(_authorized: None = Depends(verify_api_key)):
-    from gemini_translator import GEMINI_MODELS
-    has_key = bool(resolve_gemini_api_key())
-    return {
-        "gemini_enabled": has_key,
-        "models": GEMINI_MODELS,
-        "context_translation": "active" if has_key else "inactive (waiting for API key)"
-    }
-
 @app.get("/")
 @app.get("/api/info")
 def index():
@@ -485,7 +364,6 @@ def _get_gpu_vram_stats() -> Optional[dict]:
         }
     except Exception:
         return None
-
 
 def get_system_resources() -> dict:
     total_mb = 0.0
@@ -637,7 +515,6 @@ from routes_pdf import (
 
 app.include_router(pdf_router)
 
-
 async def dispatch_manga_ocr(image_bytes: bytes, pil_image: Image.Image, lang: str) -> Tuple[str, str]:
     normalized_lang = normalize_ocr_language(lang)
     supported_langs = {"auto", "ja", "ko", "zh", "en", "ru", *PDF_LATIN_OCR_LANGS}
@@ -665,15 +542,12 @@ async def dispatch_manga_ocr(image_bytes: bytes, pil_image: Image.Image, lang: s
         logger.debug("QwenVLEngine dispatch_manga_ocr error: %s", q_exc)
     return "", normalized_lang
 
-
 @app.post("/translate-manga")
 async def translate_manga(
     file: UploadFile = File(None),
     text: Optional[str] = Form(None),
     lang: str = Form("auto"),       # "auto" (Auto-detect script), "ja" (Japanese Manga), "ko" (Korean Manhwa), "zh"/"ch" (Chinese Manhua)
     target_lang: str = Form("uz"),  # "uz", "ru", "en", etc.
-    gemini_api_key: Optional[str] = Form(None),
-    x_gemini_api_key: Optional[str] = Header(None),
     _authorized: None = Depends(verify_api_key),
 ):
     """
@@ -702,31 +576,12 @@ async def translate_manga(
     # 2. Text translation
     translated_text = ""
     if extracted_text:
-        effective_gemini_key = resolve_gemini_api_key(gemini_api_key, x_gemini_api_key)
         source_code = translation_language_code(normalized_lang)
-        if effective_gemini_key:
-            try:
-                from gemini_translator import translate_single_with_gemini
-                translated_text = await run_in_threadpool(
-                    translate_single_with_gemini,
-                    extracted_text,
-                    target_lang,
-                    source_code,
-                    effective_gemini_key
-                )
-            except Exception as exc:
-                logger.debug("Gemini single translate xatosi: %s", exc)
-
+        qwen = get_qwen_vl_engine()
+        if qwen is not None:
+            translated_text = await run_in_threadpool(qwen.translate_text, extracted_text, target_lang, source_code)
         if not translated_text:
-            global _translation_semaphore
-            if _translation_semaphore is None:
-                _translation_semaphore = asyncio.Semaphore(4)
-            async with _translation_semaphore:
-                translated_text = await run_in_threadpool(
-                    translate_text, extracted_text, target_lang, source_code
-                )
-        if not translated_text:
-            raise HTTPException(status_code=502, detail="Matn aniqlandi, ammo tarjima xizmatlari javob bermadi.")
+            raise HTTPException(status_code=503, detail="Lokal Qwen modeli hozir mavjud emas; tarjima bajarilmadi.")
 
     return {
         "status": "success",
@@ -736,6 +591,24 @@ async def translate_manga(
         "detected_source_lang": normalized_lang,
         "target_lang": target_lang
     }
+
+@app.post("/translate-text")
+async def translate_text_local(
+    text: str = Form(...),
+    source_lang: str = Form("auto"),
+    target_lang: str = Form("uz"),
+    _authorized: None = Depends(verify_api_key),
+):
+    """Translate plain text through the locally loaded Qwen model only."""
+    if not text.strip():
+        raise HTTPException(status_code=400, detail="Tarjima uchun matn bo'sh bo'lmasligi kerak.")
+    qwen = get_qwen_vl_engine()
+    if qwen is None:
+        raise HTTPException(status_code=503, detail="Lokal Qwen modeli hozir mavjud emas.")
+    translated = await run_in_threadpool(qwen.translate_text, text, target_lang, source_lang)
+    if not translated:
+        raise HTTPException(status_code=503, detail="Qwen matnni tarjima qila olmadi.")
+    return {"status": "success", "translated_text": translated, "translator_used": "qwen3.5-9b"}
 
 @app.post("/ocr-manga")
 async def ocr_manga(
@@ -768,55 +641,24 @@ def _resolve_auto_image_lang(image_bytes: bytes, pil_image: Image.Image, pipe=No
             logger.debug("_resolve_auto_image_lang Qwen probe skipped: %s", exc)
     return "auto"
 
-
-def _is_gemini_requested(
-    gemini_api_key: Optional[str],
-    x_gemini_api_key: Optional[str],
-    use_gemini: Any = False,
-    translator: Optional[str] = None,
-) -> bool:
-    t_norm = translator.strip().lower() if isinstance(translator, str) else ""
-    if t_norm in {"qwen", "qwen3.5", "qwen3.5-9b", "local"}:
-        return False
-    if isinstance(use_gemini, bool) and use_gemini:
-        return True
-    if isinstance(use_gemini, str) and use_gemini.strip().lower() in {"1", "true", "yes"}:
-        return True
-    if t_norm == "gemini":
-        return True
-    if (isinstance(gemini_api_key, str) and gemini_api_key.strip()) or (isinstance(x_gemini_api_key, str) and x_gemini_api_key.strip()):
-        return True
-    return False
-
-
 @app.post("/detect-and-translate")
 async def detect_and_translate(
     file: UploadFile = File(...),
     lang: str = Form("auto"),
     target_lang: str = Form("uz"),
-    gemini_api_key: Optional[str] = Form(None),
-    x_gemini_api_key: Optional[str] = Header(None),
-    chapter_context: Optional[str] = Form(None),
-    use_gemini: bool = Form(False),
-    translator: Optional[str] = Form(None),
     _authorized: None = Depends(verify_api_key),
 ):
     """
     Accepts an entire manga/manhwa/manhua page:
     1. Detects speech bubbles, narration boxes, and borderless text via comic-text-detector.
     2. By default, runs Qwen3.5-9B (4-bit) single-pass OCR + translation (100% API-free).
-    3. Optional Gemini override: if a valid Gemini key is provided AND requested, uses Qwen3.5-9B
-       for OCR and passes unordered {block_id: text} to Gemini.
+    3. Uses the local Qwen3.5-9B model for OCR and translation.
     """
     image_bytes, pil_image = await read_image_upload(file)
     if pil_image.mode != "RGB":
         pil_image = pil_image.convert("RGB")
     width, height = pil_image.size
     normalized_lang = normalize_ocr_language(lang)
-
-    gemini_requested = _is_gemini_requested(gemini_api_key, x_gemini_api_key, use_gemini=use_gemini, translator=translator)
-    effective_gemini_key = resolve_gemini_api_key(gemini_api_key, x_gemini_api_key)
-    use_gemini_override = bool(gemini_requested and effective_gemini_key)
 
     blocks: List[Dict[str, Any]] = []
     pipeline_translator_used: Optional[str] = None
@@ -829,7 +671,7 @@ async def detect_and_translate(
                 "en" if normalized_lang in PDF_LATIN_OCR_LANGS
                 else (normalized_lang if normalized_lang in {"ja", "ko", "zh", "en", "ru"} else "auto")
             )
-            desired_target = None if use_gemini_override else target_lang
+            desired_target = target_lang
             def _pipe_proc():
                 import inspect
                 try:
@@ -869,12 +711,12 @@ async def detect_and_translate(
                         "right": min(width, int(bx2)),
                         "bottom": min(height, int(by2)),
                         "original_text": txt,
-                        "translated_text": "" if use_gemini_override else trans_txt,
+                        "translated_text": trans_txt,
                     })
     except Exception as exc:
         logger.warning("MangaTranslationPipeline xatosi /detect-and-translate da: %s", exc)
 
-    # 4. Translation resolution: Qwen3.5-9B direct by default; Gemini only if explicitly requested/configured
+    # Resolve all translations with local Qwen3.5-9B.
     translator_used: Optional[str] = None
     fallback_warning: Optional[str] = None
 
@@ -891,103 +733,38 @@ async def detect_and_translate(
         if not missing_indices:
             translator_used = pipeline_translator_used or "qwen3.5-9b"
         else:
-            # Try Qwen3.5-9B crop translation first if not requesting Gemini override
-            if not use_gemini_override:
-                qwen = get_qwen_vl_engine()
-                if qwen is not None:
-                    try:
-                        q_crops = [
-                            pil_image.crop((
-                                max(0, int(blocks[i]["left"]) - 4),
-                                max(0, int(blocks[i]["top"]) - 4),
-                                min(width, int(blocks[i]["right"]) + 4),
-                                min(height, int(blocks[i]["bottom"]) + 4),
-                            ))
-                            for i in missing_indices
-                        ]
-                        q_pairs = await run_in_threadpool(
-                            qwen.ocr_and_translate_crops, q_crops, target_lang, normalized_lang
-                        )
-                        still_missing = []
-                        for i, (src_q, tgt_q) in zip(missing_indices, q_pairs):
-                            if tgt_q and tgt_q.strip():
-                                blocks[i]["translated_text"] = tgt_q.strip()
-                                if src_q and not blocks[i]["original_text"]:
-                                    blocks[i]["original_text"] = src_q
-                            else:
-                                still_missing.append(i)
-                        missing_indices = still_missing
-                        if not missing_indices:
-                            translator_used = "qwen3.5-9b"
-                    except Exception as q_err:
-                        logger.warning("Qwen crop translation error in detect_and_translate: %s", q_err)
-
-            if missing_indices:
-                should_try_gemini = bool(effective_gemini_key) and (use_gemini_override or not translator_used)
-                gemini_fail_reason = None
-                if should_try_gemini:
-                    try:
-                        from gemini_translator import translate_dialogues_with_gemini
-                        sub_ids = [blocks[i]["block_id"] for i in missing_indices]
-                        sub_texts = [blocks[i]["original_text"] for i in missing_indices]
-                        translated_dict = await run_in_threadpool(
-                            translate_dialogues_with_gemini,
-                            sub_texts,
-                            target_lang,
-                            normalized_lang,
-                            api_key=effective_gemini_key,
-                            chapter_context=chapter_context or "",
-                            block_ids=sub_ids,
-                            return_dict=True,
-                        )
-                        still_missing = []
-                        if isinstance(translated_dict, dict):
-                            for i in missing_indices:
-                                val = translated_dict.get(blocks[i]["block_id"])
-                                if isinstance(val, str) and val.strip():
-                                    blocks[i]["translated_text"] = val.strip()
-                                else:
-                                    still_missing.append(i)
-                        elif isinstance(translated_dict, list) and len(translated_dict) == len(missing_indices):
-                            for i, trans_res in zip(missing_indices, translated_dict):
-                                if isinstance(trans_res, str) and trans_res.strip():
-                                    blocks[i]["translated_text"] = trans_res.strip()
-                                else:
-                                    still_missing.append(i)
-                        else:
-                            still_missing = list(missing_indices)
-                            gemini_fail_reason = "Gemini returned empty or mismatched translation dict"
-                        missing_indices = still_missing
-                        if not missing_indices:
-                            translator_used = "gemini"
-                    except Exception as ge:
-                        gemini_fail_reason = f"Gemini batch translation exception: {ge}"
-                        logger.error("Gemini batch translation failed: %s", gemini_fail_reason, exc_info=True)
-                elif not effective_gemini_key:
-                    gemini_fail_reason = "No GEMINI_API_KEY provided and Qwen3.5-9B unavailable"
-
-            if missing_indices:
-                translator_used = "google_fallback"
-                fallback_warning = f"Primary translation unavailable ({gemini_fail_reason}); falling back to google translate."
-                from text_translator import translate_text as _orig_translate_text
-                custom_tx = translate_text if translate_text is not _orig_translate_text else None
-                missing_texts = [blocks[i]["original_text"] for i in missing_indices]
+            # Try Qwen3.5-9B crop translation for any untranslated block.
+            qwen = get_qwen_vl_engine()
+            if qwen is not None:
                 try:
-                    translated_list = await run_in_threadpool(
-                        translate_batch,
-                        missing_texts,
-                        target_lang,
-                        translation_language_code(normalized_lang),
-                        translate_fn=custom_tx,
+                    q_crops = [
+                        pil_image.crop((
+                            max(0, int(blocks[i]["left"]) - 4),
+                            max(0, int(blocks[i]["top"]) - 4),
+                            min(width, int(blocks[i]["right"]) + 4),
+                            min(height, int(blocks[i]["bottom"]) + 4),
+                        ))
+                        for i in missing_indices
+                    ]
+                    q_pairs = await run_in_threadpool(
+                        qwen.ocr_and_translate_crops, q_crops, target_lang, normalized_lang
                     )
-                except Exception as exc:
-                    logger.debug("translate_batch failed in detect_and_translate: %s", exc)
-                    translated_list = [None for _ in missing_texts]
+                    still_missing = []
+                    for i, (src_q, tgt_q) in zip(missing_indices, q_pairs):
+                        if tgt_q and tgt_q.strip():
+                            blocks[i]["translated_text"] = tgt_q.strip()
+                            if src_q and not blocks[i]["original_text"]:
+                                blocks[i]["original_text"] = src_q
+                        else:
+                            still_missing.append(i)
+                    missing_indices = still_missing
+                    if not missing_indices:
+                        translator_used = "qwen3.5-9b"
+                except Exception as q_err:
+                    logger.warning("Qwen crop translation error in detect_and_translate: %s", q_err)
 
-                for idx, trans_res in zip(missing_indices, translated_list):
-                    blocks[idx]["translated_text"] = (
-                        trans_res if isinstance(trans_res, str) and trans_res.strip() else blocks[idx]["original_text"]
-                    )
+            if missing_indices:
+                raise HTTPException(status_code=503, detail="Lokal Qwen tarjimasi to'liq bajarilmadi; boshqa tarjima xizmatiga yuborilmadi.")
 
     # Ensure every block in blocks has category, is_dark, bg_color, and text_color
     img_np_full = np.array(pil_image)
@@ -1044,10 +821,7 @@ async def detect_and_translate(
         "blocks_count": len(blocks),
         "blocks": blocks,
     }
-    if translator_used == "google_fallback":
-        response_payload["translator_used"] = "google_fallback"
-        response_payload["warning"] = fallback_warning or "Gemini batch translation failed; google_fallback used"
-    elif translator_used:
+    if translator_used:
         response_payload["translator_used"] = translator_used
 
     return response_payload
@@ -1154,11 +928,6 @@ async def translate_page_image(
     file: UploadFile = File(...),
     lang: str = Form("auto"),
     target_lang: str = Form("uz"),
-    gemini_api_key: Optional[str] = Form(None),
-    x_gemini_api_key: Optional[str] = Header(None),
-    chapter_context: Optional[str] = Form(None),
-    use_gemini: bool = Form(False),
-    translator: Optional[str] = Form(None),
     _authorized: None = Depends(verify_api_key),
 ):
     """
@@ -1166,7 +935,7 @@ async def translate_page_image(
     1. Detects speech bubbles, narration boxes, and borderless text via comic-text-detector.
     2. Cleans text strokes using neural text segmentation + UNet mask + SimpleLaMa.
     3. By default, runs Qwen3.5-9B (4-bit) single-pass OCR + translation (100% API-free).
-       If Gemini override is explicitly requested with a valid key, translates via Gemini.
+       Qwen translates text locally; no external translation provider is used.
     4. Typesets translated text using dynamic elliptical line-wrapping.
     """
     image_bytes, pil_image = await read_image_upload(file)
@@ -1174,10 +943,6 @@ async def translate_page_image(
         pil_image = pil_image.convert("RGB")
     width, height = pil_image.size
     normalized_lang = normalize_ocr_language(lang)
-
-    gemini_requested = _is_gemini_requested(gemini_api_key, x_gemini_api_key, use_gemini=use_gemini, translator=translator)
-    effective_gemini_key = resolve_gemini_api_key(gemini_api_key, x_gemini_api_key)
-    use_gemini_override = bool(gemini_requested and effective_gemini_key)
 
     pipe = None
     try:
@@ -1194,7 +959,7 @@ async def translate_page_image(
             "en" if normalized_lang in PDF_LATIN_OCR_LANGS
             else (normalized_lang if normalized_lang in {"ja", "ko", "zh", "en", "ru"} else "auto")
         )
-        desired_target = None if use_gemini_override else target_lang
+        desired_target = target_lang
         try:
             def _run_pipe_page():
                 import inspect
@@ -1267,11 +1032,6 @@ async def translate_page_image(
         cleaned_img = pil_image
 
     if dialogues:
-        if use_gemini_override:
-            for d in speech_dialogues:
-                d.pop("translation", None)
-                d.pop("translated_text", None)
-
         missing_speech_indices = [
             idx for idx, d in enumerate(speech_dialogues)
             if not (isinstance(d.get("translation") or d.get("translated_text"), str) and (d.get("translation") or d.get("translated_text") or "").strip())
@@ -1281,77 +1041,38 @@ async def translate_page_image(
             speech_bids = [speech_dialogues[idx]["block_id"] for idx in missing_speech_indices]
             texts_to_trans = [(speech_dialogues[idx].get("transcription") or "").strip() for idx in missing_speech_indices]
 
-            # Try Qwen3.5-9B crop translation first when Gemini override wasn't requested
-            if not use_gemini_override:
-                qwen = get_qwen_vl_engine()
-                if qwen is not None:
-                    try:
-                        q_crops = []
-                        valid_q_idx = []
-                        for idx in missing_speech_indices:
-                            bbox = speech_dialogues[idx].get("bbox")
-                            if bbox and len(bbox) == 4:
-                                cx1 = max(0, int(bbox[0]) - 4)
-                                cy1 = max(0, int(bbox[1]) - 4)
-                                cx2 = min(width, int(bbox[2]) + 4)
-                                cy2 = min(height, int(bbox[3]) + 4)
-                                if cx2 > cx1 + 4 and cy2 > cy1 + 4:
-                                    q_crops.append(pil_image.crop((cx1, cy1, cx2, cy2)))
-                                    valid_q_idx.append(idx)
-                        if q_crops:
-                            q_pairs = await run_in_threadpool(
-                                qwen.ocr_and_translate_crops, q_crops, target_lang, normalized_lang
-                            )
-                            for idx, (_, tgt_q) in zip(valid_q_idx, q_pairs):
-                                if tgt_q and tgt_q.strip():
-                                    speech_dialogues[idx]["translation"] = tgt_q.strip()
-                    except Exception as q_err:
-                        logger.warning("Qwen translate fallback error in translate_page_image: %s", q_err)
-
-                missing_speech_indices = [
-                    idx for idx in missing_speech_indices
-                    if not (isinstance(speech_dialogues[idx].get("translation") or speech_dialogues[idx].get("translated_text"), str) and (speech_dialogues[idx].get("translation") or speech_dialogues[idx].get("translated_text") or "").strip())
-                ]
-                speech_bids = [speech_dialogues[idx]["block_id"] for idx in missing_speech_indices]
-                texts_to_trans = [(speech_dialogues[idx].get("transcription") or "").strip() for idx in missing_speech_indices]
-
-            if missing_speech_indices:
-                import gemini_translator as _gt_mod
-                _gt_fn = getattr(_gt_mod, "translate_dialogues_with_gemini", None)
-                _gt_is_mocked = hasattr(_gt_fn, "assert_called")
-                if effective_gemini_key or _gt_is_mocked:
-                    try:
-                        trans_res = await run_in_threadpool(
-                            _gt_fn,
-                            texts_to_trans,
-                            target_lang,
-                            normalized_lang,
-                            api_key=effective_gemini_key,
-                            chapter_context=chapter_context or "",
-                            block_ids=speech_bids,
-                            return_dict=True,
+            # Try Qwen3.5-9B crop translation for untranslated bubbles.
+            qwen = get_qwen_vl_engine()
+            if qwen is not None:
+                try:
+                    q_crops = []
+                    valid_q_idx = []
+                    for idx in missing_speech_indices:
+                        bbox = speech_dialogues[idx].get("bbox")
+                        if bbox and len(bbox) == 4:
+                            cx1 = max(0, int(bbox[0]) - 4)
+                            cy1 = max(0, int(bbox[1]) - 4)
+                            cx2 = min(width, int(bbox[2]) + 4)
+                            cy2 = min(height, int(bbox[3]) + 4)
+                            if cx2 > cx1 + 4 and cy2 > cy1 + 4:
+                                q_crops.append(pil_image.crop((cx1, cy1, cx2, cy2)))
+                                valid_q_idx.append(idx)
+                    if q_crops:
+                        q_pairs = await run_in_threadpool(
+                            qwen.ocr_and_translate_crops, q_crops, target_lang, normalized_lang
                         )
-                    except Exception as ge:
-                        logger.warning("Gemini dialog translation xatosi: %s", ge)
-                        trans_res = None
+                        for idx, (_, tgt_q) in zip(valid_q_idx, q_pairs):
+                            if tgt_q and tgt_q.strip():
+                                speech_dialogues[idx]["translation"] = tgt_q.strip()
+                except Exception as q_err:
+                    logger.warning("Qwen translate fallback error in translate_page_image: %s", q_err)
 
-                    still_missing = []
-                    if isinstance(trans_res, dict):
-                        for idx in missing_speech_indices:
-                            val = trans_res.get(speech_dialogues[idx]["block_id"])
-                            if isinstance(val, str) and val.strip():
-                                speech_dialogues[idx]["translation"] = val.strip()
-                            else:
-                                still_missing.append(idx)
-                    elif isinstance(trans_res, list) and len(trans_res) == len(missing_speech_indices):
-                        for idx, t in zip(missing_speech_indices, trans_res):
-                            if isinstance(t, str) and t.strip():
-                                speech_dialogues[idx]["translation"] = t.strip()
-                            else:
-                                still_missing.append(idx)
-                    else:
-                        still_missing = list(missing_speech_indices)
-                    missing_speech_indices = still_missing
+            missing_speech_indices = [
+                idx for idx in missing_speech_indices
+                if not (isinstance(speech_dialogues[idx].get("translation") or speech_dialogues[idx].get("translated_text"), str) and (speech_dialogues[idx].get("translation") or speech_dialogues[idx].get("translated_text") or "").strip())
+            ]
+            speech_bids = [speech_dialogues[idx]["block_id"] for idx in missing_speech_indices]
+            texts_to_trans = [(speech_dialogues[idx].get("transcription") or "").strip() for idx in missing_speech_indices]
 
             if missing_speech_indices:
                 from text_translator import translate_text as _orig_translate_text
@@ -1368,9 +1089,9 @@ async def translate_page_image(
                     logger.debug("translate_batch failed in translate_page_image: %s", exc)
                     single_res = [None for _ in missing_speech_indices]
                 for idx, t in zip(missing_speech_indices, single_res):
-                    speech_dialogues[idx]["translation"] = (
-                        t if isinstance(t, str) and t.strip() else speech_dialogues[idx].get("transcription", "")
-                    )
+                    if not isinstance(t, str) or not t.strip():
+                        raise HTTPException(status_code=503, detail="Lokal Qwen tarjimasi bajarilmadi.")
+                    speech_dialogues[idx]["translation"] = t.strip()
         for d in dialogues:
             if d.get("category") == "sfx":
                 d["translation"] = ""

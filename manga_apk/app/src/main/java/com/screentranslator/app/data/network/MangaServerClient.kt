@@ -42,6 +42,27 @@ object MangaServerClient {
         return ServerEndpoint.normalize(url, BuildConfig.DEBUG)
     }
 
+    suspend fun translateText(serverUrl: String, text: String, sourceLang: String, targetLang: String, apiKey: String = ""): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val body = MultipartBody.Builder().setType(MultipartBody.FORM)
+                .addFormDataPart("text", text)
+                .addFormDataPart("source_lang", sourceLang)
+                .addFormDataPart("target_lang", targetLang).build()
+            val request = Request.Builder().url("${normalizeUrl(serverUrl)}/translate-text")
+                .apply { if (apiKey.isNotBlank()) header("X-API-Key", apiKey) }
+                .post(body).build()
+            httpClient.newCall(request).readResponse { response ->
+                val payload = response.body?.string()
+                if (!response.isSuccessful || payload.isNullOrBlank()) Result.failure(Exception("Qwen server xatosi (${response.code})"))
+                else {
+                    val translated = runCatching { gson.fromJson(payload, Map::class.java)["translated_text"] as? String }.getOrNull()
+                    if (translated.isNullOrBlank()) Result.failure(Exception("Server tarjima matnini qaytarmadi")) else Result.success(translated)
+                }
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { Result.failure(e) }
+    }
+
     /**
      * Sends a cropped speech bubble image (and optional pre-extracted text) to /translate-manga.
      * Pass text = null/blank when server-side manga-ocr/PaddleOCR recognition is desired.

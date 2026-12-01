@@ -6,7 +6,7 @@ app_port: 8080
 
 # Manga va kitob PDF tarjima serveri
 
-FastAPI serveri matnli kitob, skan PDF va komikslarni tarjima qiladi. Android hozir PDF oqimidan foydalanadi. PDF matni Google tarjima yo'llariga yuboriladi; Android'dagi eski ekran tarjimoni uchun yozilgan DeepL/LibreTranslate/MyMemory tanlovi PDF provayderini o'zgartirmaydi.
+FastAPI serveri matnli kitob, skan PDF va komikslarni tarjima qiladi. Matn tarjimasi serverda yuklangan lokal Qwen modelida bajariladi; tarjima matni tashqi tarjima xizmatlariga yuborilmaydi. Android ilovasi barcha matn tarjimasini sozlangan serverga yuboradi.
 
 ## Ishga tushirish
 

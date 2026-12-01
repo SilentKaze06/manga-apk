@@ -1,15 +1,9 @@
 """Text translation and OCR dialogue text post-processing engine."""
 
-import html
-import json
 import logging
 import os
 import re
 import threading
-import time
-import urllib.parse
-import urllib.request
-from html.parser import HTMLParser
 from typing import Optional, List, Dict, Any
 
 try:
@@ -19,11 +13,6 @@ except ImportError:
 
 logger = logging.getLogger("manga-server")
 
-TRANSLATION_TIMEOUT_SECONDS = max(
-    1.0, min(30.0, float(os.environ.get("MANGA_TRANSLATION_TIMEOUT_SECONDS", "8")))
-)
-_google_blocked_until = 0.0
-_google_block_lock = threading.Lock()
 
 def normalize_ocr_language(value: Optional[str]) -> str:
     """Normalize UI/API language aliases to the codes supported by this server."""
@@ -360,29 +349,6 @@ def merge_horizontal_ocr_lines(items, lang: str = "en"):
         })
     return sorted(blocks, key=lambda block: (block["top"], block["left"]))
 
-class _GoogleResultParser(HTMLParser):
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.depth = 0
-        self.parts = []
-
-    def handle_starttag(self, tag, attrs):
-        if self.depth and tag not in {"br", "hr", "img", "input", "meta", "link", "wbr"}:
-            self.depth += 1
-        elif set((dict(attrs).get("class") or "").split()) & {"result-container", "t0"}:
-            self.depth = 1
-
-    def handle_endtag(self, tag):
-        if tag in {"br", "hr", "img", "input", "meta", "link", "wbr"}:
-            return
-        if self.depth:
-            self.depth -= 1
-
-    def handle_data(self, data):
-        if self.depth:
-            self.parts.append(data)
-
-
 def translate_text(
     text: str,
     target_lang: str,
@@ -390,8 +356,7 @@ def translate_text(
     cancel_event: Optional[threading.Event] = None,
     document_mode: str = "comic",
 ) -> Optional[str]:
-    """Use two bounded Google routes and stop retries when cancellation is requested."""
-    global _google_blocked_until
+    """Translate with the local Qwen model; never sends text to a translation API."""
     clean_text = text.strip()
     if not clean_text:
         return ""
@@ -400,157 +365,23 @@ def translate_text(
 
     src_param = translation_language_code(source_lang)
     target_param = translation_language_code(target_lang, default="uz")
-
-    # High-accuracy DeepL translation when available (for Russian, English, Japanese, etc.)
     try:
-        from deepl_translator import translate_single_with_deepl, is_deepl_supported
-        if is_deepl_supported(target_param):
-            deepl_res = translate_single_with_deepl(
-                clean_text,
-                target_param,
-                src_param,
-                document_mode=document_mode,
-                cancel_event=cancel_event,
-            )
-            if deepl_res:
-                return deepl_res
-    except InterruptedError:
-        raise
-    except Exception as exc:
-        logger.debug("DeepL translation exception: %s", exc)
-
-    # If Google was recently rate-limited (429 HTTPError on cloud datacenter IPs),
-    # skip directly to the MyMemory fallback to avoid stalling requests.
-    with _google_block_lock:
-        is_google_blocked = time.monotonic() < _google_blocked_until
-    if not is_google_blocked:
-        # Both Google routes have finite socket timeouts, a shared retry budget,
-        # and bounded responses. Route 0 uses high-limit dict-chrome-ex; Route 1 uses m?.
-        query = urllib.parse.urlencode({"sl": src_param, "tl": target_param, "q": clean_text})
-        urls = [
-            f"https://clients5.google.com/translate_a/t?client=dict-chrome-ex&{query}",
-            f"https://translate.google.com/m?{query}",
-        ]
-        deadline = time.monotonic() + TRANSLATION_TIMEOUT_SECONDS * len(urls)
-        for index, url in enumerate(urls):
-            if cancel_event is not None and cancel_event.is_set():
-                raise InterruptedError("Tarjima töxtatildi.")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            try:
-                req = urllib.request.Request(
-                    url,
-                    headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                        "Accept": "*/*",
-                    }
-                )
-                with urllib.request.urlopen(req, timeout=min(TRANSLATION_TIMEOUT_SECONDS, remaining)) as resp:
-                    chunks, received = [], 0
-                    read_chunk = getattr(resp, "read1", resp.read)
-                    while received <= 1024 * 1024:
-                        if cancel_event is not None and cancel_event.is_set():
-                            raise InterruptedError("Tarjima töxtatildi.")
-                        if time.monotonic() >= deadline:
-                            raise TimeoutError("Translation deadline exceeded")
-                        chunk = read_chunk(min(65536, 1024 * 1024 + 1 - received))
-                        if not chunk:
-                            break
-                        chunks.append(chunk)
-                        received += len(chunk)
-                    raw = b"".join(chunks)
-                if len(raw) > 1024 * 1024:
-                    raise ValueError("Translation response exceeds limit")
-                if cancel_event is not None and cancel_event.is_set():
-                    raise InterruptedError("Tarjima töxtatildi.")
-                if index == 0:
-                    data = json.loads(raw.decode("utf-8"))
-                    if isinstance(data, list) and data:
-                        if isinstance(data[0], list) and data[0]:
-                            if isinstance(data[0][0], str):
-                                translated = str(data[0][0]).strip()
-                            else:
-                                translated = "".join(
-                                    (segment[0] if isinstance(segment, (list, tuple)) else str(segment))
-                                    for segment in data[0]
-                                    if segment and (segment[0] if isinstance(segment, (list, tuple)) else segment)
-                                ).strip()
-                        elif isinstance(data[0], str):
-                            translated = str(data[0]).strip()
-                        else:
-                            translated = ""
-                    else:
-                        translated = ""
-                else:
-                    parser = _GoogleResultParser()
-                    parser.feed(raw.decode("utf-8"))
-                    translated = "".join(parser.parts).strip()
-                if translated:
-                    return translated
-            except InterruptedError:
-                raise
-            except Exception as exc:
-                err_str = str(exc)
-                if "429" in err_str or getattr(exc, "code", None) == 429:
-                    with _google_block_lock:
-                        _google_blocked_until = time.monotonic() + 300.0  # Cool down for 5 minutes
-                logger.debug("Google tarjima yo'li %d ishlamadi: %s", index + 1, type(exc).__name__)
-
-    if os.environ.get("MANGA_USE_MYMEMORY_FALLBACK", "false").lower() in ("1", "true", "yes") and len(clean_text) <= 480:
         if cancel_event is not None and cancel_event.is_set():
             raise InterruptedError("Tarjima töxtatildi.")
         try:
-            def _detect_script_language(sample: str) -> str:
-                if any('\u3040' <= c <= '\u30ff' for c in sample):
-                    return "ja"
-                if any('\uac00' <= c <= '\ud7af' or '\u1100' <= c <= '\u11ff' for c in sample):
-                    return "ko"
-                if any('\u4e00' <= c <= '\u9fff' for c in sample):
-                    return "zh"
-                if any('\u0400' <= c <= '\u04ff' for c in sample):
-                    return "ru"
-                return "en"
-
-            mm_src = src_param if src_param != "auto" else _detect_script_language(clean_text)
-            if mm_src != target_param:
-                mm_query = urllib.parse.urlencode({"q": clean_text, "langpair": f"{mm_src}|{target_param}"})
-                mm_url = f"https://api.mymemory.translated.net/get?{mm_query}"
-                mm_req = urllib.request.Request(
-                    mm_url,
-                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"}
-                )
-                with urllib.request.urlopen(mm_req, timeout=TRANSLATION_TIMEOUT_SECONDS) as resp:
-                    raw_bytes = resp.read(1024 * 1024)
-                    mm_data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
-                    status = mm_data.get("responseStatus")
-                    res_text = mm_data.get("responseData", {}).get("translatedText")
-                    res_upper = (res_text or "").strip().upper()
-                    is_mm_error = (
-                        not res_upper
-                        or res_upper.startswith("MYMEMORY WARNING")
-                        or res_upper.startswith("INVALID")
-                        or "QUERY LENGTH LIMIT EXCEEDED" in res_upper
-                        or "PLEASE SELECT TWO DISTINCT LANGUAGES" in res_upper
-                        or "NO QUERY SPECIFIED" in res_upper
-                        or "TOO MANY REQUESTS" in res_upper
-                        or "IS AN INVALID" in res_upper
-                        or "INVALID SOURCE LANGUAGE" in res_upper
-                        or "INVALID TARGET LANGUAGE" in res_upper
-                        or "INVALID EMAIL" in res_upper
-                    )
-                    if status == 200 and not is_mm_error:
-                        return html.unescape(res_text).strip()
-        except InterruptedError:
-            raise
-        except Exception as exc:
-            logger.warning("MyMemory fallback xatosi: %s", exc)
-
-    return None
-
-
-BATCH_DELIMITER = "\n|||\n"
-
+            from ml.qwen_vl_engine import get_shared_qwen_engine
+        except ImportError:
+            from qwen_vl_engine import get_shared_qwen_engine
+        qwen = get_shared_qwen_engine()
+        if not qwen.is_available:
+            return None
+        translated = qwen.translate_text(clean_text, target_param, src_param)
+        return translated or None
+    except InterruptedError:
+        raise
+    except Exception as exc:
+        logger.warning("Local Qwen translation failed: %s", exc)
+        return None
 
 def translate_batch(
     texts: list[str],
@@ -560,122 +391,18 @@ def translate_batch(
     document_mode: str = "comic",
     translate_fn: Optional[Any] = None,
 ) -> list[Optional[str]]:
-    """
-    Translates a list of texts in batch (using DeepL batch JSON API when configured,
-    otherwise bounded '\n|||\n' GET chunks with individual fallback).
-    Returns None in failed slots (never substitutes untranslated original text).
-    """
-    if not texts:
-        return []
-
-    non_empty_indices = [i for i, t in enumerate(texts) if t and t.strip()]
-    if not non_empty_indices:
-        return ["" for _ in texts]
-
-    results: list[Optional[str]] = ["" if not (t and t.strip()) else None for t in texts]
-
-    # Prefer native DeepL batch POST when no custom translate_fn is injected
-    if translate_fn is None:
-        try:
-            from deepl_translator import (
-                translate_dialogues_with_deepl,
-                is_deepl_supported,
-                get_deepl_api_key,
-            )
-            target_param = translation_language_code(target_lang, default="uz")
-            if is_deepl_supported(target_param) and get_deepl_api_key():
-                batch_inputs = [texts[i].strip() for i in non_empty_indices]
-                if document_mode != "book" and normalize_ocr_language(source_lang) == "en":
-                    batch_inputs = [repair_english_word_spacing(t) for t in batch_inputs]
-                deepl_res = translate_dialogues_with_deepl(
-                    batch_inputs,
-                    target_param,
-                    translation_language_code(source_lang),
-                    document_mode=document_mode,
-                    cancel_event=cancel_event,
-                )
-                if deepl_res and len(deepl_res) == len(non_empty_indices):
-                    for idx, val in zip(non_empty_indices, deepl_res):
-                        results[idx] = val.strip() if isinstance(val, str) and val.strip() else None
-                    return results
-        except InterruptedError:
-            raise
-        except Exception as exc:
-            logger.debug("Batch DeepL translation failed: %s", exc)
-
+    """Translate each item with Qwen locally; never call external translation APIs."""
+    results: list[Optional[str]] = []
     tx_fn = translate_fn or translate_text
-
-    def _call_tx(item_text: str) -> Optional[str]:
-        try:
-            import inspect
-            params = inspect.signature(tx_fn).parameters
-            kwargs = {}
-            if "cancel_event" in params:
-                kwargs["cancel_event"] = cancel_event
-            if "document_mode" in params:
-                kwargs["document_mode"] = document_mode
-            res = tx_fn(item_text, target_lang, source_lang, **kwargs)
-        except TypeError:
-            res = tx_fn(item_text, target_lang, source_lang)
-        return res.strip() if isinstance(res, str) and res.strip() else None
-
-    if len(non_empty_indices) == 1:
-        idx = non_empty_indices[0]
-        results[idx] = _call_tx(texts[idx])
-        return results
-
-    # Group into bounded GET chunks; items containing literal delimiter or >900 chars run individually
-    chunks: list[list[int]] = []
-    current_chunk: list[int] = []
-    current_len = 0
-    for idx in non_empty_indices:
-        item = texts[idx].strip()
-        if "|||" in item or len(item) > 900:
-            if current_chunk:
-                chunks.append(current_chunk)
-                current_chunk, current_len = [], 0
-            chunks.append([idx])
-            continue
-        extra = len(item) + (len(BATCH_DELIMITER) if current_chunk else 0)
-        if current_chunk and (current_len + extra > 1200 or len(current_chunk) >= 12):
-            chunks.append(current_chunk)
-            current_chunk, current_len = [], 0
-        current_chunk.append(idx)
-        current_len += len(item) + (len(BATCH_DELIMITER) if len(current_chunk) > 1 else 0)
-    if current_chunk:
-        chunks.append(current_chunk)
-
-    for chunk in chunks:
+    for text in texts:
         if cancel_event is not None and cancel_event.is_set():
             raise InterruptedError("Tarjima töxtatildi.")
-        if len(chunk) == 1:
-            idx = chunk[0]
-            results[idx] = _call_tx(texts[idx])
+        if not text or not text.strip():
+            results.append("")
             continue
-        joined_text = BATCH_DELIMITER.join(texts[i].strip() for i in chunk)
-        translated_joined = None
         try:
-            translated_joined = _call_tx(joined_text)
-        except InterruptedError:
-            raise
-        except Exception as exc:
-            logger.debug("Batch translation chunk failed: %s", exc)
-
-        if translated_joined:
-            parts = re.split(r'\s*\|\|\|\s*', translated_joined)
-            if len(parts) == len(chunk) and all(p.strip() for p in parts):
-                for idx, part in zip(chunk, parts):
-                    results[idx] = part.strip()
-                continue
-            logger.debug(
-                "Batch translation split count mismatch: got %d parts for %d items, falling back to individual",
-                len(parts),
-                len(chunk),
-            )
-
-        for idx in chunk:
-            if cancel_event is not None and cancel_event.is_set():
-                raise InterruptedError("Tarjima töxtatildi.")
-            results[idx] = _call_tx(texts[idx])
-
+            value = tx_fn(text, target_lang, source_lang, cancel_event=cancel_event, document_mode=document_mode)
+        except TypeError:
+            value = tx_fn(text, target_lang, source_lang)
+        results.append(value.strip() if isinstance(value, str) and value.strip() else None)
     return results

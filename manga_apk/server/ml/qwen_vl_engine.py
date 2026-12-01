@@ -405,6 +405,32 @@ class QwenVLEngine:
             decoded.append(processor.decode(gen_ids, skip_special_tokens=True))
         return decoded
 
+    def translate_text(self, text: str, target_lang: str, source_lang: str = "auto") -> str:
+        """Translate plain text with the same local Qwen model, without an external API."""
+        model, processor = self.load_model()
+        if model is None or processor is None:
+            return ""
+        target = _LANG_DISPLAY_NAMES.get((target_lang or "en").lower().split("-")[0], target_lang)
+        source_code = (source_lang or "auto").lower().split("-")[0]
+        source = _LANG_DISPLAY_NAMES.get(source_code, source_lang) if source_code != "auto" else "auto-detected"
+        prompt = (
+            f"Translate the following text from {source} into {target}. Preserve its meaning and tone. "
+            "Return only the translation, with no explanation or quotation marks.\n\n" + text.strip()
+        )
+        messages = [{"role": "user", "content": [{"type": "text", "text": prompt}]}]
+        rendered = self._apply_template_text(processor, messages)
+        with self._lock:
+            inputs = processor(text=[rendered], padding=True, return_tensors="pt")
+            device = getattr(model, "device", None)
+            if device is None or str(device) == "meta":
+                device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            inputs = inputs.to(device)
+            input_len = int(inputs["input_ids"].shape[1])
+            with torch.inference_mode():
+                outputs = model.generate(**inputs, do_sample=False, max_new_tokens=512)
+        raw = processor.decode(outputs[0][input_len:], skip_special_tokens=True)
+        return clean_qwen_output_text(raw, target_lang=target_lang)
+
     def ocr_and_translate_crop(
         self,
         crop_img: Image.Image,
@@ -457,7 +483,7 @@ class QwenVLEngine:
         return results
 
     def ocr_crop(self, crop_img: Image.Image, source_lang: str = "auto") -> str:
-        """Clean OCR-only mode (used when Gemini override is requested)."""
+        """Clean OCR-only mode for optional OCR-only requests."""
         prompt = _build_ocr_only_prompt(source_lang=source_lang)
         outputs = self._generate_batch([crop_img], prompt, max_new_tokens=128)
         if not outputs:
