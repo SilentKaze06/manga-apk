@@ -244,6 +244,7 @@ image = (
     timeout=1800,
     scaledown_window=600,
     max_containers=int(os.environ.get("MODAL_MAX_CONTAINERS", "2")),
+    secrets=[modal.Secret.from_name("manga-qwen-server-config")],
 )
 @modal.asgi_app()
 def fastapi_app():
