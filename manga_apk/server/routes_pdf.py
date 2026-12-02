@@ -57,7 +57,7 @@ router = APIRouter()
 MAX_PDF_UPLOAD_BYTES = max(1024 * 1024, int(os.environ.get("MANGA_MAX_PDF_UPLOAD_BYTES", str(50 * 1024 * 1024))))
 MAX_PDF_PAGES = max(1, int(os.environ.get("MANGA_MAX_PDF_PAGES", "500")))
 PDF_OCR_DPI = max(96, min(300, int(os.environ.get("MANGA_PDF_OCR_DPI", "180"))))
-PDF_OCR_MAX_PIXELS = max(1_000_000, int(os.environ.get("MANGA_PDF_OCR_MAX_PIXELS", str(16 * 1024 * 1024))))
+PDF_OCR_MAX_PIXELS = max(1_000_000, int(os.environ.get("MANGA_PDF_OCR_MAX_PIXELS", str(24 * 1024 * 1024))))
 PDF_ENABLED = os.environ.get("MANGA_PDF_ENABLED", "false" if os.environ.get("K_SERVICE") else "true").strip().lower() in {"1", "true", "yes"}
 
 PDF_LATIN_OCR_LANGS = {"fr", "de", "es", "pt", "it", "tr", "nl", "pl", "uz"}
@@ -491,27 +491,10 @@ def ocr_pdf_page(
     pixel_limited_scale = (PDF_OCR_MAX_PIXELS / page_area) ** 0.5
     scale = min(target_scale, pixel_limited_scale)
     if document_mode == "comic":
-        try:
-            imgs = page.get_images(full=True) or []
-        except Exception:
-            imgs = []
-        if imgs:
-            max_img_w = 0
-            max_img_h = 0
-            for img_info in imgs:
-                try:
-                    iw = int(img_info[2] or 0)
-                    ih = int(img_info[3] or 0)
-                    if iw * ih > max_img_w * max_img_h:
-                        max_img_w, max_img_h = iw, ih
-                except Exception:
-                    pass
-            if max_img_w > 0 and max_img_h > 0:
-                native_scale = max(
-                    max_img_w / max(1.0, float(rect.width)),
-                    max_img_h / max(1.0, float(rect.height)),
-                )
-                scale = min(scale, max(1.0, native_scale))
+        from pdf_renderer import _compute_page_native_scale
+        native_scale = _compute_page_native_scale(page)
+        if native_scale is not None:
+            scale = min(scale, max(1.0, native_scale))
     if scale < 0.1:
         raise PdfJobError("PDF bet ölçami OCR uçun juda katta.")
     pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)

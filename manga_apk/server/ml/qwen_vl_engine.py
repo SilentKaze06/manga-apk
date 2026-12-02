@@ -183,7 +183,9 @@ def _build_ocr_translate_prompt(target_lang: str, source_lang: str = "auto") -> 
         "2. If the crop contains NO readable text (pure artwork, rock/tree texture, hair, screentone, barcode, or empty space) OR contains ONLY sound effects/onomatopoeia (e.g. MURM, ZRK, FWP, POP, BAM, SFX), return {\"src\": \"\", \"tgt\": \"\"}. NEVER guess or invent words when text is absent or unreadable.\n"
         "3. If the text is standalone punctuation (?, !, ?!, ...), keep the exact punctuation in both src and tgt.\n"
         f"4. {lang_rules} Translate meaning naturally — NEVER phoneticize or transliterate ordinary words (e.g. translate BYE as ПОКА/XAYR, not БАЙ).\n"
-        "5. NEVER output markdown formatting (_, *, `), explanations, or extra text.\n"
+        "5. Keep the translation concise and bubble-fit: write natural, punchy comic dialogue without wordy filler so it fits cleanly inside a speech bubble.\n"
+        "6. Keep character names, titles, and ranks (e.g. S-Rank, A-Rank, Murim, Master) accurate and consistent without distorting them.\n"
+        "7. NEVER output markdown formatting (_, *, `), explanations, or extra text.\n"
         'Return ONLY valid JSON: {"src": "...", "tgt": "..."}'
     )
 
@@ -445,7 +447,7 @@ class QwenVLEngine:
     ) -> Tuple[str, str]:
         """Single-crop OCR + direct translation (completely order-independent)."""
         prompt = _build_ocr_translate_prompt(target_lang=target_lang, source_lang=source_lang)
-        outputs = self._generate_batch([crop_img], prompt, max_new_tokens=160)
+        outputs = self._generate_batch([crop_img], prompt, max_new_tokens=320)
         if not outputs:
             return "", ""
         src, tgt = parse_ocr_translate_json(outputs[0], target_lang=target_lang)
@@ -472,7 +474,7 @@ class QwenVLEngine:
         for start in range(0, len(crops), step):
             chunk = crops[start:start + step]
             try:
-                raw_outputs = self._generate_batch(chunk, prompt, max_new_tokens=160)
+                raw_outputs = self._generate_batch(chunk, prompt, max_new_tokens=320)
                 for raw in raw_outputs:
                     src, tgt = parse_ocr_translate_json(raw, target_lang=target_lang)
                     if src and _PUNCT_ONLY_RE.fullmatch(src) and not tgt:

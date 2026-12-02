@@ -710,6 +710,43 @@ def _sample_page_background_color(src_page, rect: pymupdf.Rect) -> list[float]:
     return [1.0, 1.0, 1.0]
 
 
+def _compute_page_native_scale(page) -> Optional[float]:
+    """Compute native pixel-to-point scale from images actually placed on `page`."""
+    try:
+        rect = page.rect
+        rect_w = max(1.0, float(rect.width))
+        rect_h = max(1.0, float(rect.height))
+        infos = page.get_image_info(xrefs=True) or []
+    except Exception:
+        return None
+    if not infos:
+        return None
+
+    best_area = 0.0
+    best_scale: Optional[float] = None
+    for info in infos:
+        try:
+            iw = int(info.get("width") or 0)
+            ih = int(info.get("height") or 0)
+            if iw <= 0 or ih <= 0:
+                continue
+            bbox = info.get("bbox")
+            if bbox and len(bbox) == 4:
+                bw = max(1.0, float(bbox[2]) - float(bbox[0]))
+                bh = max(1.0, float(bbox[3]) - float(bbox[1]))
+                area = bw * bh
+                cand_scale = max(iw / bw, ih / bh) if area >= rect_w * rect_h * 0.25 else max(iw / rect_w, ih / rect_h)
+            else:
+                area = float(iw * ih)
+                cand_scale = max(iw / rect_w, ih / rect_h)
+            if area > best_area:
+                best_area = area
+                best_scale = cand_scale
+        except Exception:
+            continue
+    return best_scale
+
+
 def _write_comic_pdf(
     input_path: Path,
     output_path: Path,
@@ -761,7 +798,6 @@ def _write_comic_pdf(
                         is_short_or_numeric = len(orig_text.split()) <= 2 or norm_orig.isdigit()
                         is_block_cleaned = (block.get("cleaned") is True)
                         if norm_orig and norm_orig == norm_trans and not is_block_cleaned and not is_short_or_numeric:
-                            overflow.append(block)
                             continue
 
                         # Prefer accurate text bbox over tail-inflated overlay_bbox for centering
@@ -827,7 +863,7 @@ def _write_comic_pdf(
                             )
                             if remaining >= 0:
                                 break
-                        if remaining < 0:
+                        if remaining < 0 and len(dialogue["translation"]) > 500:
                             overflow.append(dialogue["_source_block"])
                 finally:
                     if cleaned_image is not None:
@@ -846,28 +882,10 @@ def _write_comic_pdf(
             # Strict 2-Pass Fallback (when cleaned_path is missing or render_translated_dialogues is unavailable)
             else:
                 from PIL import Image
-                render_scale = 1.0
-                try:
-                    imgs = src_page.get_images(full=True) or []
-                except Exception:
-                    imgs = []
-                if imgs:
-                    max_iw, max_ih = 0, 0
-                    for img_info in imgs:
-                        try:
-                            iw = int(img_info[2] or 0)
-                            ih = int(img_info[3] or 0)
-                            if iw * ih > max_iw * max_ih:
-                                max_iw, max_ih = iw, ih
-                        except Exception:
-                            pass
-                    if max_iw > 0 and max_ih > 0 and src_page.rect.width > 0 and src_page.rect.height > 0:
-                        render_scale = max(
-                            1.0,
-                            min(2.5, max(max_iw / src_page.rect.width, max_ih / src_page.rect.height)),
-                        )
+                native_fb = _compute_page_native_scale(src_page)
+                render_scale = max(1.0, min(2.5, native_fb)) if native_fb is not None else 1.0
                 page_area = max(1.0, float(src_page.rect.width * src_page.rect.height))
-                render_scale = max(0.25, min(render_scale, (16_777_216 / page_area) ** 0.5))
+                render_scale = max(0.25, min(render_scale, (24 * 1024 * 1024 / page_area) ** 0.5))
                 src_pix = src_page.get_pixmap(matrix=pymupdf.Matrix(render_scale, render_scale), alpha=False)
                 with Image.frombytes("RGB", [src_pix.width, src_pix.height], src_pix.samples) as src_pil:
                     fb_buf = io.BytesIO()
@@ -898,7 +916,6 @@ def _write_comic_pdf(
                         is_short_or_numeric = len(orig_text.split()) <= 2 or norm_orig.isdigit()
                         is_block_cleaned = (block.get("cleaned") is True)
                         if norm_orig and norm_orig == norm_trans and not is_block_cleaned and not is_short_or_numeric:
-                            overflow.append(block)
                             continue
 
                         polygon = block.get("overlay_polygon")

@@ -496,6 +496,133 @@ class NeuralThreeStagePipelineTests(unittest.TestCase):
                 self.assertEqual(len(out_doc[0].get_images(full=True)), 1)
             self.assertLess(out_pdf.stat().st_size, src_pdf.stat().st_size * 0.5)
 
+    def test_get_image_info_ignores_shared_xobjects_from_other_pages(self):
+        """_compute_page_native_scale uses get_image_info(xrefs=True) so shared /Resources from other pages are ignored."""
+        import tempfile
+        from pathlib import Path
+        import pymupdf
+        import pdf_renderer
+        import routes_pdf
+
+        self.assertGreaterEqual(routes_pdf.PDF_OCR_MAX_PIXELS, 24 * 1024 * 1024)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            big_im = root / "big.png"
+            small_im = root / "small.png"
+            Image.new("RGB", (900, 3000), (255, 255, 255)).save(big_im)
+            Image.new("RGB", (450, 400), (255, 255, 255)).save(small_im)
+
+            pdf_path = root / "shared_res.pdf"
+            doc = pymupdf.open()
+            doc.new_page(width=900, height=3000)
+            doc.new_page(width=450, height=400)
+            doc[0].insert_image(doc[0].rect, filename=str(big_im))
+            doc[1].insert_image(doc[1].rect, filename=str(small_im))
+            # Share page 0's image inside page 1's /Resources/XObject while page 1 only draws small_im
+            p1_res = doc.xref_get_key(doc[1].xref, "Resources")
+            big_img_xref = doc[0].get_images(full=True)[0][0]
+            if p1_res[0] == "xref":
+                res_xref = int(p1_res[1].split()[0])
+                doc.xref_set_key(res_xref, "XObject/UnusedBig", f"{big_img_xref} 0 R")
+            else:
+                doc.xref_set_key(doc[1].xref, "Resources/XObject/UnusedBig", f"{big_img_xref} 0 R")
+            doc.save(pdf_path)
+            doc.close()
+
+            with pymupdf.open(pdf_path) as check_doc:
+                # get_images(full=True) on page 1 sees UnusedBig (900x3000 -> scale 7.5),
+                # whereas _compute_page_native_scale (get_image_info) sees only placed 450x400 -> 1.0
+                self.assertEqual(len(check_doc[1].get_images(full=True)), 2)
+                self.assertAlmostEqual(pdf_renderer._compute_page_native_scale(check_doc[1]), 1.0, places=2)
+
+    def test_small_comic_block_never_creates_false_overflow_page(self):
+        """A small block already rendered on composited_img must not append a spurious A4 overflow page."""
+        import tempfile
+        from pathlib import Path
+        import pymupdf
+        import pdf_renderer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_pdf = root / "small_block.pdf"
+            out_pdf = root / "small_block_out.pdf"
+            doc = pymupdf.open()
+            doc.new_page(width=400, height=600)
+            doc.save(src_pdf)
+            doc.close()
+
+            Image.new("RGB", (400, 600), (255, 255, 255)).save(root / "cleaned_p0.png")
+            pages_data = [
+                {
+                    "cleaned_image_filename": "cleaned_p0.png",
+                    "ocr_attempted": True,
+                    "blocks": [
+                        {
+                            "original": "RD | DE TE",
+                            "translated": "RD | DETE",
+                            "bbox": [20, 20, 42, 32],
+                            "overlay_bbox": [20, 20, 42, 32],
+                            "category": "speech_bubble",
+                            "cleaned": False,
+                        },
+                        {
+                            "original": "Tiny box",
+                            "translated": "Kichik matn sig'sa ham sig'masa ham A4 chiqmasin",
+                            "bbox": [50, 50, 72, 62],
+                            "overlay_bbox": [50, 50, 72, 62],
+                            "category": "speech_bubble",
+                            "cleaned": True,
+                        },
+                    ],
+                }
+            ]
+            pdf_renderer._write_comic_pdf(src_pdf, out_pdf, pages_data, include_source=False)
+            with pymupdf.open(out_pdf) as out_doc:
+                self.assertEqual(out_doc.page_count, 1)
+
+    def test_qwen_crop_uses_320_max_tokens_and_prompt_rules(self):
+        """ocr_and_translate_crop/crops must use max_new_tokens=320 and include brevity + term consistency rules."""
+        from ml.qwen_vl_engine import QwenVLEngine, _build_ocr_translate_prompt
+
+        prompt = _build_ocr_translate_prompt(target_lang="ru", source_lang="en")
+        self.assertIn("concise", prompt.lower())
+        self.assertIn("consistent", prompt.lower())
+
+        eng = QwenVLEngine()
+        captured_tokens = []
+
+        def _fake_gen(crops, _prompt, max_new_tokens=160):
+            captured_tokens.append(max_new_tokens)
+            return ['{"src": "S-Rank", "tgt": "S-Ранг"}' for _ in crops]
+
+        crop = Image.new("RGB", (80, 60), (255, 255, 255))
+        with patch.object(eng, "load_model", return_value=(object(), object())), patch.object(
+            eng, "_generate_batch", side_effect=_fake_gen
+        ):
+            src, tgt = eng.ocr_and_translate_crop(crop, "ru", "en")
+            self.assertEqual((src, tgt), ("S-Rank", "S-Ранг"))
+            batch = eng.ocr_and_translate_crops([crop, crop], "ru", "en", batch_size=2)
+            self.assertEqual(len(batch), 2)
+        self.assertEqual(captured_tokens, [320, 320])
+
+    def test_font_style_prefers_static_bold_with_cyrillic_and_uzbek(self):
+        """Static bold fonts must take priority over variable fonts while preserving Cyrillic + Uzbek glyphs."""
+        from pathlib import Path
+        from ml.font_style import get_styled_font, verify_font_glyph_coverage
+
+        sample = "Привет мир! O'zbekcha ÖöĞğŞşÇç"
+        for style, expected_names in (
+            ("dialogue", {"BalsamiqSans-Bold.ttf", "comicbd.ttf"}),
+            ("shout", {"RussoOne-Regular.ttf", "BalsamiqSans-Bold.ttf"}),
+            ("narration", {"PTSerif-Bold.ttf", "BalsamiqSans-Bold.ttf"}),
+            ("thought", {"BalsamiqSans-BoldItalic.ttf", "BalsamiqSans-Italic.ttf"}),
+            ("sfx_title", {"AmaticSC-Bold.ttf", "RussoOne-Regular.ttf"}),
+        ):
+            f = get_styled_font(style, 22, sample_text=sample)
+            self.assertIn(Path(f.path).name, expected_names)
+            self.assertTrue(verify_font_glyph_coverage(f, "АаЯяÖöĞğŞşÇç"))
+
 
 if __name__ == "__main__":
     unittest.main()

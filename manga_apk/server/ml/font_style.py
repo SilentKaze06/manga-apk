@@ -24,32 +24,38 @@ except (ImportError, ValueError):
 
 logger = logging.getLogger(__name__)
 
-# 5 manga style buckets mapped to free SIL OFL Google Fonts (with local fallbacks)
+# 5 manga style buckets mapped to free SIL OFL Google Fonts (static Bold/heavy prioritized before variable fonts)
 STYLE_FONT_BUCKETS: Dict[str, List[str]] = {
     "dialogue": [
         "BalsamiqSans-Bold.ttf",
-        "ShantellSans-Bold.ttf",
         "comicbd.ttf",
+        "ComicNeue-Bold.ttf",
+        "ShantellSans-Bold.ttf",
+        "arialbd.ttf",
     ],
     "shout": [
-        "ShantellSans-ExtraBold.ttf",
         "RussoOne-Regular.ttf",
         "BalsamiqSans-Bold.ttf",
+        "ShantellSans-ExtraBold.ttf",
+        "comicbd.ttf",
+        "arialbd.ttf",
     ],
     "narration": [
-        "Lora-Bold.ttf",
         "PTSerif-Bold.ttf",
+        "Lora-Bold.ttf",
         "DejaVuSerif-Bold.ttf",
+        "BalsamiqSans-Bold.ttf",
     ],
     "thought": [
-        "BalsamiqSans-Italic.ttf",
         "BalsamiqSans-BoldItalic.ttf",
+        "BalsamiqSans-Italic.ttf",
         "Caveat-Bold.ttf",
     ],
     "sfx_title": [
         "AmaticSC-Bold.ttf",
         "RussoOne-Regular.ttf",
         "BalsamiqSans-Bold.ttf",
+        "ShantellSans-ExtraBold.ttf",
     ],
 }
 
@@ -149,6 +155,37 @@ def _resolve_font_file(filename: str) -> Optional[Path]:
     return None
 
 
+def _apply_variable_bold_weight(font: ImageFont.FreeTypeFont, filename: str) -> None:
+    """Force Bold/ExtraBold weight on variable fonts so they never fall back to Light/Regular."""
+    try:
+        axes = font.get_variation_axes()
+    except Exception:
+        return
+    if not axes:
+        return
+    fname_l = filename.lower()
+    target_w = 800.0 if "extrabold" in fname_l else (700.0 if "bold" in fname_l else None)
+    if target_w is None:
+        return
+    values = []
+    changed = False
+    for ax in axes:
+        raw_name = ax.get("name") or b""
+        name = raw_name.decode("utf-8", "ignore").lower() if isinstance(raw_name, bytes) else str(raw_name).lower()
+        val = float(ax.get("default", 400.0))
+        if "weight" in name or "wght" in name:
+            lo = float(ax.get("minimum", val))
+            hi = float(ax.get("maximum", val))
+            val = max(lo, min(hi, target_w))
+            changed = True
+        values.append(val)
+    if changed:
+        try:
+            font.set_variation_by_axes(values)
+        except Exception:
+            pass
+
+
 @lru_cache(maxsize=256)
 def _load_verified_styled_font(style: str, size: int, required_chars: str):
     bucket = STYLE_FONT_BUCKETS.get(style, STYLE_FONT_BUCKETS["dialogue"])
@@ -159,6 +196,7 @@ def _load_verified_styled_font(style: str, size: int, required_chars: str):
             continue
         try:
             font = ImageFont.truetype(str(fpath), int(size))
+            _apply_variable_bold_weight(font, fname)
             if verify_font_glyph_coverage(font, check_str):
                 return font
         except Exception as exc:
