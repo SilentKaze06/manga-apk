@@ -547,14 +547,15 @@ def render_translated_dialogues(image: Image.Image, dialogues: list, orig_image:
             paragraphs = [text.strip()]
 
         total_words = sum(len(p.split()) for p in paragraphs)
+        diag_scale = (bw * bh) ** 0.5
         if style == "sfx_title":
-            max_fs = min(44, max(16, int((bw * bh) ** 0.5 * 0.28)))
+            max_fs = min(88, max(20, int(diag_scale * 0.30)))
         elif style == "shout":
-            max_fs = min(34, max(15, int((bw * bh) ** 0.5 * 0.24)))
+            max_fs = min(76, max(18, int(diag_scale * 0.26)))
         elif total_words <= 2 and len(text.strip()) <= 8 and ("!" in text or "?" in text):
-            max_fs = min(28, max(14, int((bw * bh) ** 0.5 * 0.22)))
+            max_fs = min(70, max(16, int(diag_scale * 0.24)))
         else:
-            max_fs = min(24, max(14, int((bw * bh) ** 0.5 * 0.19)))
+            max_fs = min(64, max(16, int(diag_scale * 0.21)))
 
         min_fs = 9
         hard_min_fs = 7 if min(bw, bh) >= 45 else 4

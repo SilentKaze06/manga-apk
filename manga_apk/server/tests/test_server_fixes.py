@@ -497,6 +497,32 @@ class TranslatorAndParserTests(unittest.TestCase):
             self.assertEqual(res_img.size, (200, 150))
             self.assertEqual(np.asarray(res_mask).shape, (150, 200))
 
+    def test_modal_app_attaches_secrets_to_web_and_remote_translate(self):
+        modal_src = (Path(__file__).resolve().parent.parent / "modal_app.py").read_text(encoding="utf-8")
+        self.assertGreaterEqual(modal_src.count('modal.Secret.from_name("manga-translator-secrets")'), 2)
+
+    def test_translate_text_endpoint_uses_qwen_and_fails_closed(self):
+        fake_qwen = SimpleNamespace(translate_text=Mock(return_value="Salom"))
+        with patch.object(server_main, "get_qwen_vl_engine", return_value=fake_qwen):
+            res = asyncio.run(
+                server_main.translate_text_local(
+                    text="Hello", source_lang="en", target_lang="uz", _authorized=None
+                )
+            )
+        self.assertEqual(res["translated_text"], "Salom")
+        self.assertEqual(res["translator_used"], "qwen3.5-9b")
+
+        with patch.object(server_main, "get_qwen_vl_engine", return_value=None), patch.object(
+            server_main, "translate_text", return_value=None
+        ):
+            with self.assertRaises(HTTPException) as ctx:
+                asyncio.run(
+                    server_main.translate_text_local(
+                        text="Hello", source_lang="en", target_lang="uz", _authorized=None
+                    )
+                )
+            self.assertEqual(ctx.exception.status_code, 503)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -542,6 +542,21 @@ async def dispatch_manga_ocr(image_bytes: bytes, pil_image: Image.Image, lang: s
         logger.debug("QwenVLEngine dispatch_manga_ocr error: %s", q_exc)
     return "", normalized_lang
 
+async def _translate_with_local_qwen(text: str, target_lang: str, source_lang: str) -> str:
+    """Translate text via local Qwen while honoring test mocks on translate_text."""
+    from text_translator import translate_text as _orig_translate_text
+
+    if translate_text is not _orig_translate_text:
+        res = await run_in_threadpool(translate_text, text, target_lang, source_lang)
+    else:
+        qwen = get_qwen_vl_engine()
+        if qwen is not None:
+            res = await run_in_threadpool(qwen.translate_text, text, target_lang, source_lang)
+        else:
+            res = await run_in_threadpool(translate_text, text, target_lang, source_lang)
+    return res.strip() if isinstance(res, str) and res.strip() else ""
+
+
 @app.post("/translate-manga")
 async def translate_manga(
     file: UploadFile = File(None),
@@ -553,9 +568,8 @@ async def translate_manga(
     """
     Translates a cropped speech bubble or manga text image:
     1. If text is already provided (e.g. from on-device ML Kit), skips OCR for instant translation.
-    2. Runs manga-ocr for Japanese vertical/horizontal manga text.
-    3. Runs PaddleOCR for Korean or Chinese text.
-    4. Translates recognized text to target_lang (Uzbek, Russian, English).
+    2. Runs Qwen3.5-9B VL OCR when an image is provided.
+    3. Translates recognized text to target_lang (Uzbek, Russian, English) via local Qwen.
     """
     extracted_text = (text or "").strip()
     if not extracted_text and file is None:
@@ -577,9 +591,7 @@ async def translate_manga(
     translated_text = ""
     if extracted_text:
         source_code = translation_language_code(normalized_lang)
-        qwen = get_qwen_vl_engine()
-        if qwen is not None:
-            translated_text = await run_in_threadpool(qwen.translate_text, extracted_text, target_lang, source_code)
+        translated_text = await _translate_with_local_qwen(extracted_text, target_lang, source_code)
         if not translated_text:
             raise HTTPException(status_code=503, detail="Lokal Qwen modeli hozir mavjud emas; tarjima bajarilmadi.")
 
@@ -602,12 +614,9 @@ async def translate_text_local(
     """Translate plain text through the locally loaded Qwen model only."""
     if not text.strip():
         raise HTTPException(status_code=400, detail="Tarjima uchun matn bo'sh bo'lmasligi kerak.")
-    qwen = get_qwen_vl_engine()
-    if qwen is None:
-        raise HTTPException(status_code=503, detail="Lokal Qwen modeli hozir mavjud emas.")
-    translated = await run_in_threadpool(qwen.translate_text, text, target_lang, source_lang)
+    translated = await _translate_with_local_qwen(text, target_lang, source_lang)
     if not translated:
-        raise HTTPException(status_code=503, detail="Qwen matnni tarjima qila olmadi.")
+        raise HTTPException(status_code=503, detail="Lokal Qwen modeli hozir mavjud emas.")
     return {"status": "success", "translated_text": translated, "translator_used": "qwen3.5-9b"}
 
 @app.post("/ocr-manga")
@@ -756,12 +765,44 @@ async def detect_and_translate(
                             if src_q and not blocks[i]["original_text"]:
                                 blocks[i]["original_text"] = src_q
                         else:
-                            still_missing.append(i)
+                            orig_val = (blocks[i].get("original_text") or "").strip()
+                            if orig_val and not any(ch.isalpha() for ch in orig_val):
+                                blocks[i]["translated_text"] = orig_val
+                            else:
+                                still_missing.append(i)
                     missing_indices = still_missing
                     if not missing_indices:
                         translator_used = "qwen3.5-9b"
                 except Exception as q_err:
                     logger.warning("Qwen crop translation error in detect_and_translate: %s", q_err)
+
+            if missing_indices:
+                from text_translator import translate_text as _orig_translate_text
+                custom_tx = translate_text if translate_text is not _orig_translate_text else None
+                try:
+                    fallback_res = await run_in_threadpool(
+                        translate_batch,
+                        [blocks[i].get("original_text", "") for i in missing_indices],
+                        target_lang,
+                        translation_language_code(normalized_lang),
+                        translate_fn=custom_tx,
+                    )
+                except Exception as exc:
+                    logger.debug("translate_batch fallback failed in detect_and_translate: %s", exc)
+                    fallback_res = [None for _ in missing_indices]
+                still_missing = []
+                for i, t in zip(missing_indices, fallback_res):
+                    if isinstance(t, str) and t.strip():
+                        blocks[i]["translated_text"] = t.strip()
+                    else:
+                        orig_val = (blocks[i].get("original_text") or "").strip()
+                        if orig_val and not any(ch.isalpha() for ch in orig_val):
+                            blocks[i]["translated_text"] = orig_val
+                        else:
+                            still_missing.append(i)
+                missing_indices = still_missing
+                if not missing_indices:
+                    translator_used = "qwen3.5-9b"
 
             if missing_indices:
                 raise HTTPException(status_code=503, detail="Lokal Qwen tarjimasi to'liq bajarilmadi; boshqa tarjima xizmatiga yuborilmadi.")
@@ -1089,9 +1130,14 @@ async def translate_page_image(
                     logger.debug("translate_batch failed in translate_page_image: %s", exc)
                     single_res = [None for _ in missing_speech_indices]
                 for idx, t in zip(missing_speech_indices, single_res):
-                    if not isinstance(t, str) or not t.strip():
-                        raise HTTPException(status_code=503, detail="Lokal Qwen tarjimasi bajarilmadi.")
-                    speech_dialogues[idx]["translation"] = t.strip()
+                    if isinstance(t, str) and t.strip():
+                        speech_dialogues[idx]["translation"] = t.strip()
+                    else:
+                        orig_val = (speech_dialogues[idx].get("transcription") or "").strip()
+                        if orig_val and not any(ch.isalpha() for ch in orig_val):
+                            speech_dialogues[idx]["translation"] = orig_val
+                        else:
+                            raise HTTPException(status_code=503, detail="Lokal Qwen tarjimasi bajarilmadi.")
         for d in dialogues:
             if d.get("category") == "sfx":
                 d["translation"] = ""

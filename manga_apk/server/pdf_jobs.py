@@ -516,6 +516,10 @@ def translate_pdf_file(
                     detected_lang = ocr_result.get("detected_source_lang")
                     if "cleaned_image_filename" in ocr_result and ocr_result["cleaned_image_filename"]:
                         page_result["cleaned_image_filename"] = ocr_result["cleaned_image_filename"]
+                    if "ocr_attempted" in ocr_result:
+                        page_result["ocr_attempted"] = bool(ocr_result["ocr_attempted"])
+                    if ocr_result.get("empty_comic_page"):
+                        page_result["empty_comic_page"] = True
                 else:
                     blocks, detected_lang = ocr_result, None
                 if not isinstance(blocks, list):

@@ -602,7 +602,20 @@ def ocr_pdf_page(
                     blocks.append(blk_dict)
 
                 if not blocks:
-                    raise PdfJobError("ML OCR matn topmadi; zaxira OCR tekshiriladi.")
+                    detected_lang = (
+                        normalized_lang
+                        if normalized_lang in PDF_LATIN_OCR_LANGS
+                        else pipeline_res.get("detected_source_lang", normalized_lang)
+                    )
+                    _set_main_pipeline_error(None)
+                    return {
+                        "blocks": [],
+                        "detected_source_lang": detected_lang,
+                        "cleaned_image_filename": None,
+                        "ocr_attempted": False,
+                        "empty_comic_page": True,
+                        "rotation": int(getattr(page, "rotation", 0)) % 360,
+                    }
 
                 if cleaned_img is not None and job_dir is not None and any(b.get("cleaned") for b in blocks):
                     cleaned_filename = f"cleaned_page_{page_index:04d}.png"

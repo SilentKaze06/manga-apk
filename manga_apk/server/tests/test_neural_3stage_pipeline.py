@@ -196,6 +196,162 @@ class NeuralThreeStagePipelineTests(unittest.TestCase):
         self.assertEqual(len(deduped), 1)
         self.assertEqual(deduped[0]["label"], "text_bubble")
 
+    def test_tall_webtoon_ctd_unet_slicing_masks_top_and_bottom(self):
+        """900x4000 tall webtoon page must slice CTD UNet vertically so both top and bottom regions have mask pixels."""
+        import torch
+        from ml.comic_detector import ComicTextDetector
+
+        tall_img = Image.new("RGB", (900, 4000), (255, 255, 255))
+        draw = ImageDraw.Draw(tall_img)
+        draw.rectangle([100, 120, 420, 260], fill=(15, 15, 15))
+        draw.rectangle([100, 3600, 420, 3760], fill=(15, 15, 15))
+
+        fake_rtdetr = SimpleNamespace(
+            is_available=True,
+            detect=lambda _im: [
+                {"box": [90, 110, 430, 270], "score": 0.95, "label": "text_bubble"},
+                {"box": [90, 3590, 430, 3770], "score": 0.95, "label": "text_bubble"},
+            ],
+        )
+
+        # Fake CTD UNet returns high mask activation wherever input slice has dark pixels
+        def _fake_ctd_net(tensor):
+            # tensor shape: [1, 3, H, W], values in [0, 1]
+            dark = (tensor.mean(dim=1, keepdim=True) < 0.5).float()
+            return None, dark, None
+
+        det = ComicTextDetector(device="cpu", half=False)
+        det._net = _fake_ctd_net
+
+        with patch("ml.comic_detector.get_shared_bubble_rtdetr", return_value=fake_rtdetr):
+            blocks, mask = det.detect(tall_img)
+
+        self.assertEqual(len(blocks), 2)
+        self.assertEqual(mask.shape, (4000, 900))
+        self.assertGreater(int(np.count_nonzero(mask[110:270, 90:430])), 100)
+        self.assertGreater(int(np.count_nonzero(mask[3590:3770, 90:430])), 100)
+
+    def test_cleaning_recovers_from_single_pixel_noisy_mask(self):
+        """A 1-pixel noisy mask inside text_box must fall back to local ink mask so dark text is fully cleaned."""
+        from ml.cleaning import clean_block_with_mask
+
+        page = np.full((300, 400, 3), 255, dtype=np.uint8)
+        pil_p = Image.fromarray(page)
+        draw = ImageDraw.Draw(pil_p)
+        draw.rectangle([40, 40, 300, 160], outline=(0, 0, 0), width=3)
+        # Draw thin text-like dark strokes inside the white bubble
+        for x_bar in range(95, 235, 18):
+            draw.rectangle([x_bar, 82, x_bar + 4, 114], fill=(10, 10, 10))
+        page_rgb = np.array(pil_p)
+
+        noisy_mask = np.zeros((300, 400), dtype=np.uint8)
+        noisy_mask[82, 95] = 255  # Only 1 noisy pixel
+
+        block = {
+            "box": [40, 40, 300, 160],
+            "text_box": [80, 70, 250, 125],
+            "bubble_box": [45, 45, 295, 155],
+            "label": "text_bubble",
+            "category": "speech_bubble",
+        }
+        cleaned, applied, path_used = clean_block_with_mask(page_rgb, block, noisy_mask, lama=None)
+        self.assertEqual(path_used, "fast_solid_fill")
+        self.assertGreater(int(np.count_nonzero(applied)), 500)
+        self.assertGreater(int(np.min(cleaned[80:116, 90:245])), 240)
+
+    def test_typesetting_scales_font_above_24px_in_large_bubbles(self):
+        """Large high-DPI speech bubbles should use font sizes > 24px when text fits comfortably."""
+        from ml.typesetting import render_translated_dialogues
+        from PIL import ImageFont
+
+        captured_sizes = []
+        import ml.typesetting as ts_mod
+        orig_get_styled_font = ts_mod.get_styled_font
+
+        def _spy_font(style, size, sample_text=""):
+            captured_sizes.append(size)
+            return orig_get_styled_font(style, size, sample_text=sample_text)
+
+        big_img = Image.new("RGB", (900, 900), (255, 255, 255))
+        dlgs = [{
+            "bbox": [100, 100, 600, 500],
+            "translation": "SALOM!",
+            "category": "speech_bubble",
+        }]
+        with patch.object(ts_mod, "get_styled_font", side_effect=_spy_font):
+            _ = render_translated_dialogues(big_img, dlgs)
+
+        self.assertTrue(any(s > 24 for s in captured_sizes), f"Expected font size > 24, got {captured_sizes}")
+
+    def test_pdf_renderer_cyrillic_searchable_and_no_empty_page_transcript(self):
+        """Cyrillic search layer must preserve Cyrillic without '?', and empty comic pages must not append A4 pages."""
+        import tempfile
+        from pathlib import Path
+        import pymupdf
+        import pdf_renderer
+        import routes_pdf
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_pdf = root / "comic.pdf"
+            out_pdf = root / "comic_out.pdf"
+            doc = pymupdf.open()
+            p1 = doc.new_page(width=400, height=600)
+            p1.draw_rect(pymupdf.Rect(30, 40, 220, 140), fill=(1, 1, 1), color=(0, 0, 0))
+            p2 = doc.new_page(width=400, height=600)
+            p2.draw_rect(pymupdf.Rect(0, 0, 400, 600), fill=(0.95, 0.95, 0.95))
+            doc.save(src_pdf)
+            doc.close()
+
+            cleaned_p1 = Image.new("RGB", (400, 600), (255, 255, 255))
+            cleaned_p1.save(root / "cleaned_page_0000.png")
+
+            # Verify routes_pdf returns empty_comic_page cleanly without error when no blocks detected
+            fake_pipe = SimpleNamespace(
+                process_page=lambda _im, **_kw: {
+                    "cleaned_image": Image.new("RGB", (400, 600), "white"),
+                    "cleaned_bubble_ids": [],
+                    "requires_ocr_fallback": False,
+                    "detected_source_lang": "en",
+                    "dialogues": [],
+                }
+            )
+            with pymupdf.open(src_pdf) as src_doc, patch("main.get_manga_pipeline", return_value=fake_pipe):
+                empty_res = routes_pdf.ocr_pdf_page(src_doc[1], "en", "comic", page_index=1, job_dir=root)
+            self.assertEqual(empty_res["blocks"], [])
+            self.assertFalse(empty_res.get("ocr_attempted", True))
+            self.assertTrue(empty_res.get("empty_comic_page"))
+
+            pages_data = [
+                {
+                    "cleaned_image_filename": "cleaned_page_0000.png",
+                    "ocr_attempted": True,
+                    "blocks": [
+                        {
+                            "original": "WHY DID I...",
+                            "translated": "ПОЧЕМУ Я...",
+                            "bbox": [30, 40, 220, 140],
+                            "overlay_bbox": [30, 40, 220, 140],
+                            "category": "speech_bubble",
+                            "cleaned": True,
+                        }
+                    ],
+                },
+                {
+                    "cleaned_image_filename": None,
+                    "ocr_attempted": False,
+                    "empty_comic_page": True,
+                    "blocks": [],
+                },
+            ]
+            pdf_renderer._write_comic_pdf(src_pdf, out_pdf, pages_data, include_source=False)
+
+            with pymupdf.open(out_pdf) as out_doc:
+                self.assertEqual(out_doc.page_count, 2)
+                p1_text = out_doc[0].get_text()
+                self.assertIn("ПОЧЕМУ", p1_text)
+                self.assertNotIn("?", p1_text)
+
 
 if __name__ == "__main__":
     unittest.main()

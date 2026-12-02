@@ -850,6 +850,54 @@ class ComicTextDetector:
     def is_available(self) -> bool:
         return self.load_model() is not None
 
+    def _run_ctd_unet_single(self, rgb_slice: np.ndarray, net) -> np.ndarray:
+        """Run CTD UNet character segmentation on a single RGB slice and return uint8 binary mask."""
+        sh, sw = rgb_slice.shape[:2]
+        img_lb, _, (dw, dh) = _letterbox(rgb_slice, new_shape=self.input_size, stride=64)
+        img_chw = np.ascontiguousarray(img_lb.transpose((2, 0, 1))[::-1])
+        img_tensor = torch.from_numpy(img_chw).unsqueeze(0).to(self.device)
+        img_tensor = img_tensor.half() if self.half else img_tensor.float()
+        img_tensor = img_tensor / 255.0
+
+        with self._lock:
+            with torch.inference_mode():
+                _, mask_raw, _ = net(img_tensor)
+
+        mask_np = mask_raw.squeeze().detach().cpu().float().numpy()
+        mask_u8 = np.clip(mask_np * 255.0, 0, 255).astype(np.uint8)
+        end_y = mask_u8.shape[0] - dh if dh > 0 else mask_u8.shape[0]
+        end_x = mask_u8.shape[1] - dw if dw > 0 else mask_u8.shape[1]
+        mask_u8 = mask_u8[:end_y, :end_x]
+        mask_u8 = cv2.resize(mask_u8, (sw, sh), interpolation=cv2.INTER_LINEAR)
+        return (mask_u8 > int(self.mask_thresh * 255)).astype(np.uint8) * 255
+
+    def _run_ctd_unet_mask(self, rgb_np: np.ndarray) -> np.ndarray:
+        """Run CTD UNet mask extraction, slicing tall webtoon pages vertically with overlap."""
+        im_h, im_w = rgb_np.shape[:2]
+        full_mask = np.zeros((im_h, im_w), dtype=np.uint8)
+        net = self.load_model()
+        if net is None or im_h <= 0 or im_w <= 0:
+            return full_mask
+
+        if im_h / float(max(1, im_w)) <= 2.0:
+            return self._run_ctd_unet_single(rgb_np, net)
+
+        slice_h = min(im_h, max(int(im_w * 1.5), 1024))
+        overlap = max(128, int(slice_h * 0.20))
+        stride = max(1, slice_h - overlap)
+
+        y_start = 0
+        while y_start < im_h:
+            y_end = min(im_h, y_start + slice_h)
+            if y_end == im_h and y_start > 0:
+                y_start = max(0, im_h - slice_h)
+            slice_mask = self._run_ctd_unet_single(rgb_np[y_start:y_end, :], net)
+            full_mask[y_start:y_end, :] = np.maximum(full_mask[y_start:y_end, :], slice_mask)
+            if y_end >= im_h:
+                break
+            y_start += stride
+        return full_mask
+
     def detect(self, pil_image: Image.Image) -> Tuple[List[Dict], np.ndarray]:
         """
         3-stage neural detection:
@@ -895,27 +943,8 @@ class ComicTextDetector:
         if match_bubbles_to_text_blocks is not None:
             rt_text = match_bubbles_to_text_blocks(rt_text, rt_bubbles)
 
-        # Stage 2: CTD UNet pixel-level character segmentation mask (ignoring CTD box merging)
-        ctd_mask_bin = empty_mask
-        net = self.load_model()
-        if net is not None:
-            bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-            img_rgb_for_lb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            img_lb, _, (dw, dh) = _letterbox(img_rgb_for_lb, new_shape=self.input_size, stride=64)
-            img_chw = np.ascontiguousarray(img_lb.transpose((2, 0, 1))[::-1])
-            img_tensor = torch.from_numpy(img_chw).unsqueeze(0).to(self.device)
-            img_tensor = img_tensor.half() if self.half else img_tensor.float()
-            img_tensor = img_tensor / 255.0
-
-            with self._lock:
-                with torch.inference_mode():
-                    _, mask_raw, _ = net(img_tensor)
-
-            mask_np = mask_raw.squeeze().detach().cpu().float().numpy()
-            mask_u8 = np.clip(mask_np * 255.0, 0, 255).astype(np.uint8)
-            mask_u8 = mask_u8[: mask_u8.shape[0] - dh, : mask_u8.shape[1] - dw]
-            mask_u8 = cv2.resize(mask_u8, (im_w, im_h), interpolation=cv2.INTER_LINEAR)
-            ctd_mask_bin = (mask_u8 > int(self.mask_thresh * 255)).astype(np.uint8) * 255
+        # Stage 2: CTD UNet pixel-level character segmentation mask (sliced vertically for tall webtoons)
+        ctd_mask_bin = self._run_ctd_unet_mask(rgb)
 
         # Intersect CTD mask with union of RT-DETR-v2 text boxes so non-text artwork is never masked
         text_union_mask = np.zeros((im_h, im_w), dtype=np.uint8)

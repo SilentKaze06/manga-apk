@@ -805,22 +805,28 @@ def _write_comic_pdf(
 
                     new_page = translated.new_page(width=src_page.rect.width, height=src_page.rect.height)
                     new_page.insert_image(new_page.rect, stream=comp_bytes)
-                    # Keep a non-visible text layer for selection/search and detect text
-                    # that still needs the transcript page when it cannot fit its bubble.
+                    # Keep a non-visible Unicode/Cyrillic search layer without triggering false
+                    # overflow pages (visible text is already rendered on composited_img).
                     for dialogue in dialogues:
                         x0, y0, x1, y1 = dialogue["bbox"]
                         text_rect = pymupdf.Rect(
                             x0 / scale_x, y0 / scale_y,
                             x1 / scale_x, y1 / scale_y,
                         )
-                        remaining = new_page.insert_textbox(
-                            text_rect,
-                            dialogue["translation"],
-                            fontname="helv",
-                            fontsize=4,
-                            render_mode=3,
-                            overlay=True,
-                        )
+                        font_name, font_buffer, shaped_text = _get_font_and_shaped_text(dialogue["translation"])
+                        _insert_page_font(new_page, font_name, font_buffer)
+                        remaining = -1.0
+                        for search_fs in (4.0, 2.5, 1.5, 0.8):
+                            remaining = new_page.insert_textbox(
+                                text_rect,
+                                shaped_text,
+                                fontname=font_name,
+                                fontsize=search_fs,
+                                render_mode=3,
+                                overlay=True,
+                            )
+                            if remaining >= 0:
+                                break
                         if remaining < 0:
                             overflow.append(dialogue["_source_block"])
                 finally:
@@ -990,8 +996,6 @@ def _write_comic_pdf(
                     valid_ov = [b for b in overflow if _has_renderable_content(str(b.get("translated", "")))]
                     if valid_ov:
                         transcript_pages.append((page_index + 1, valid_ov))
-                elif not page_blocks and page_data.get("ocr_attempted"):
-                    transcript_pages.append((page_index + 1, [{"original": "", "translated": "Bu betda matn aniqlanmadi."}]))
 
         for source_page, blocks in transcript_pages:
             _comic_pdf_transcript_page(translated, source_page, blocks, include_source)

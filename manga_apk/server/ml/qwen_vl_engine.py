@@ -407,6 +407,9 @@ class QwenVLEngine:
 
     def translate_text(self, text: str, target_lang: str, source_lang: str = "auto") -> str:
         """Translate plain text with the same local Qwen model, without an external API."""
+        clean_input = (text or "").strip()
+        if not clean_input:
+            return ""
         model, processor = self.load_model()
         if model is None or processor is None:
             return ""
@@ -415,11 +418,14 @@ class QwenVLEngine:
         source = _LANG_DISPLAY_NAMES.get(source_code, source_lang) if source_code != "auto" else "auto-detected"
         prompt = (
             f"Translate the following text from {source} into {target}. Preserve its meaning and tone. "
-            "Return only the translation, with no explanation or quotation marks.\n\n" + text.strip()
+            "Return only the translation, with no explanation or quotation marks.\n\n" + clean_input
         )
         messages = [{"role": "user", "content": [{"type": "text", "text": prompt}]}]
         rendered = self._apply_template_text(processor, messages)
+        max_tokens = max(512, min(1536, len(clean_input) * 2))
         with self._lock:
+            if hasattr(processor, "tokenizer") and processor.tokenizer is not None:
+                processor.tokenizer.padding_side = "left"
             inputs = processor(text=[rendered], padding=True, return_tensors="pt")
             device = getattr(model, "device", None)
             if device is None or str(device) == "meta":
@@ -427,7 +433,7 @@ class QwenVLEngine:
             inputs = inputs.to(device)
             input_len = int(inputs["input_ids"].shape[1])
             with torch.inference_mode():
-                outputs = model.generate(**inputs, do_sample=False, max_new_tokens=512)
+                outputs = model.generate(**inputs, do_sample=False, max_new_tokens=max_tokens)
         raw = processor.decode(outputs[0][input_len:], skip_special_tokens=True)
         return clean_qwen_output_text(raw, target_lang=target_lang)
 

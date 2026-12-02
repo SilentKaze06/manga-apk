@@ -368,6 +368,7 @@ def test_detect(image: str, out: str = "debug_detect.png"):
     scaledown_window=600,
     max_containers=int(os.environ.get("MODAL_MAX_CONTAINERS", "2")),
     volumes={"/data": volume},
+    secrets=[modal.Secret.from_name("manga-translator-secrets")],
 )
 async def translate_page_remote(image_bytes: bytes, target_lang: str = "uz", lang: str = "auto") -> bytes:
     """

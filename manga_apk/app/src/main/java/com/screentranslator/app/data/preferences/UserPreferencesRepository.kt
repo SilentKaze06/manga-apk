@@ -32,7 +32,7 @@ data class UserSettings(
     val mangaSourceLanguage: MangaSourceLanguage = MangaSourceLanguage.AUTO,
     val mangaServerUrl: String = UserPreferencesRepository.defaultMangaServerUrl(),
     val mangaServerApiKey: String = "",
-    val useMangaServer: Boolean = false
+    val useMangaServer: Boolean = UserPreferencesRepository.defaultUseMangaServer()
 )
 
 /**
@@ -46,6 +46,7 @@ class UserPreferencesRepository(private val context: Context) {
         } else {
             "https://silentkaze06--manga-translator-fastapi-app.us-east.modal.run"
         }
+        fun defaultUseMangaServer(): Boolean = !BuildConfig.DEBUG
         private val DEFAULT_SETTINGS = UserSettings()
     }
 

@@ -236,12 +236,16 @@ def clean_block_with_mask(
         return page_rgb, np.zeros((h, w), dtype=np.uint8), "skipped"
 
     # Extract character mask strictly within text_box
+    box_area = max(1, (tx2 - tx1) * (ty2 - ty1))
+    min_mask_px = max(12, int(box_area * 0.015))
     char_mask = np.zeros((h, w), dtype=np.uint8)
     if page_mask is not None and page_mask.shape[:2] == (h, w):
         char_mask[ty1:ty2, tx1:tx2] = (page_mask[ty1:ty2, tx1:tx2] > 0).astype(np.uint8) * 255
-    else:
+    if np.count_nonzero(char_mask) < min_mask_px:
         gray = cv2.cvtColor(page_rgb, cv2.COLOR_RGB2GRAY)
-        char_mask = generate_ink_stroke_mask(gray, [tx1, ty1, tx2, ty2], pad=2)
+        ink_mask = generate_ink_stroke_mask(gray, [tx1, ty1, tx2, ty2], pad=2)
+        if np.count_nonzero(ink_mask) > np.count_nonzero(char_mask):
+            char_mask = ink_mask
 
     if not np.any(char_mask > 0):
         cat = str(block.get("category", "")).lower()
@@ -256,7 +260,9 @@ def clean_block_with_mask(
                 return page_rgb, applied, "fast_solid_fill"
         return page_rgb, np.zeros((h, w), dtype=np.uint8), "empty_mask"
 
-    k_sz = max(3, int(dilate_px) | 1)
+    eff_dilate = max(int(dilate_px), min(14, int(round(max(w, h) / 400.0)) + 3))
+    eff_dilate = min(eff_dilate, max(4, (ty2 - ty1) // 3))
+    k_sz = max(3, int(eff_dilate) | 1)
     k_dil = cv2.getStructuringElement(cv2.MORPH_RECT, (k_sz, k_sz))
 
     # Determine context crop around text_box + dilated mask
@@ -290,11 +296,18 @@ def clean_block_with_mask(
     if is_text_bubble:
         is_uniform, median_rgb = _is_uniform_ring(crop_rgb, crop_dilated, ring_bounds)
         if is_uniform and median_rgb is not None:
+            fill_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            bubble_fill_mask = cv2.dilate(crop_dilated, fill_kernel, iterations=1)
+            bx1_r, by1_r, bx2_r, by2_r = ring_bounds
+            if bx2_r > bx1_r and by2_r > by1_r:
+                bound_u8 = np.zeros_like(bubble_fill_mask)
+                bound_u8[by1_r:by2_r, bx1_r:bx2_r] = 255
+                bubble_fill_mask = cv2.bitwise_and(bubble_fill_mask, bound_u8)
             fill_patch = np.empty_like(crop_rgb)
             fill_patch[:, :] = median_rgb
-            composited = _feather_composite(crop_rgb, fill_patch, crop_dilated, feather_px=1)
+            composited = _feather_composite(crop_rgb, fill_patch, bubble_fill_mask, feather_px=max(2, int(feather_px)))
             out_page[cy1:cy2, cx1:cx2] = composited
-            applied_mask[cy1:cy2, cx1:cx2] = crop_dilated
+            applied_mask[cy1:cy2, cx1:cx2] = bubble_fill_mask
             return out_page, applied_mask, "fast_solid_fill"
 
     # Neural inpainting path (text_free or colored/gradient/textured text_bubble)
