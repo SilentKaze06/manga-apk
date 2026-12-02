@@ -352,6 +352,150 @@ class NeuralThreeStagePipelineTests(unittest.TestCase):
                 self.assertIn("ПОЧЕМУ", p1_text)
                 self.assertNotIn("?", p1_text)
 
+    def test_uniform_ring_ignores_missed_ink_outliers_and_uses_outer_margin(self):
+        """Missed dark strokes adjacent to mask must not break _is_uniform_ring uniformity."""
+        from ml.cleaning import _is_uniform_ring
+
+        crop = np.full((160, 200, 3), 248, dtype=np.uint8)
+        mask = np.zeros((160, 200), dtype=np.uint8)
+        mask[55:105, 55:145] = 255
+        # Place missed dark ink pixels right in the 9px ring outside mask
+        crop[50:54, 70:110] = [10, 10, 10]
+
+        is_uni, med = _is_uniform_ring(
+            crop,
+            mask,
+            ring_bounds=(15, 15, 185, 145),
+            text_box_bounds=(45, 45, 155, 115),
+        )
+        self.assertTrue(is_uni)
+        self.assertIsNotNone(med)
+        self.assertTrue(np.allclose(med, [248, 248, 248], atol=2))
+
+    def test_lama_aligned_crop_downscales_oversized_crop_before_lama(self):
+        """Crops with max side > 1024 must downscale to <=1024 before LaMa and restore exact shape."""
+        from ml.cleaning import _run_lama_aligned_crop
+
+        crop_rgb = np.full((640, 1280, 3), 200, dtype=np.uint8)
+        crop_mask = np.zeros((640, 1280), dtype=np.uint8)
+        crop_mask[200:400, 400:800] = 255
+        seen_sizes = []
+
+        def _fake_lama(im, _m):
+            seen_sizes.append(im.size)
+            return im
+
+        out = _run_lama_aligned_crop(crop_rgb, crop_mask, _fake_lama)
+        self.assertEqual(out.shape, (640, 1280, 3))
+        self.assertEqual(len(seen_sizes), 1)
+        self.assertLessEqual(max(seen_sizes[0]), 1024)
+
+    def test_comic_pdf_jobs_use_single_worker_and_routes_clamps_native_scale(self):
+        """Comic PDF mode caps page_workers=1 by default and clamps OCR render scale to native image scale."""
+        import os
+        import tempfile
+        from pathlib import Path
+        import pymupdf
+        import routes_pdf
+        import pdf_jobs
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_pdf = root / "webtoon_native.pdf"
+            img_path = root / "panel.png"
+            Image.new("RGB", (900, 1200), (255, 255, 255)).save(img_path)
+            doc = pymupdf.open()
+            p = doc.new_page(width=900, height=1200)
+            p.insert_image(p.rect, filename=str(img_path))
+            doc.save(src_pdf)
+            doc.close()
+
+            captured_sizes = []
+
+            def _fake_process_page(pil_im, **_kw):
+                captured_sizes.append(pil_im.size)
+                return {
+                    "cleaned_image": pil_im.copy(),
+                    "cleaned_bubble_ids": [],
+                    "requires_ocr_fallback": False,
+                    "detected_source_lang": "en",
+                    "dialogues": [],
+                }
+
+            fake_pipe = SimpleNamespace(process_page=_fake_process_page)
+            with pymupdf.open(src_pdf) as src_doc, patch("main.get_manga_pipeline", return_value=fake_pipe):
+                routes_pdf.ocr_pdf_page(src_doc[0], "en", "comic", page_index=0, job_dir=root)
+            self.assertEqual(captured_sizes, [(900, 1200)])
+
+            # Verify comic mode defaults to 1 worker even when MANGA_PDF_PAGE_WORKERS=4
+            seen_threads = set()
+
+            def _fake_ocr(_pg, _sl, _dm, **_kw):
+                seen_threads.add(threading.get_ident())
+                return {"blocks": [], "detected_source_lang": "en", "ocr_attempted": False}
+
+            # Create 2-page PDF
+            doc2 = pymupdf.open()
+            for _ in range(2):
+                p_i = doc2.new_page(width=200, height=200)
+                p_i.insert_image(p_i.rect, filename=str(img_path))
+            src2 = root / "two_comic.pdf"
+            doc2.save(src2)
+            doc2.close()
+
+            with patch.dict(os.environ, {"MANGA_PDF_PAGE_WORKERS": "4"}, clear=False):
+                pdf_jobs.translate_pdf_file(
+                    input_path=src2,
+                    output_path=root / "two_out.pdf",
+                    page_cache_path=root / "cache.json",
+                    title="T",
+                    source_lang="en",
+                    target_lang="ru",
+                    output_mode="translated",
+                    translate_text=lambda t, tl, sl: t,
+                    progress_callback=lambda *_: None,
+                    cancel_event=threading.Event(),
+                    ocr_page=_fake_ocr,
+                    document_mode="comic",
+                )
+            self.assertEqual(len(seen_threads), 1)
+
+    def test_comic_pdf_fallback_avoids_xobject_duplication_and_compresses_jpeg(self):
+        """Fallback branch must rasterize only the target page as JPEG without cloning source PDF XObjects."""
+        import tempfile
+        from pathlib import Path
+        import pymupdf
+        import pdf_renderer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_pdf = root / "multi_noisy.pdf"
+            out_pdf = root / "single_out.pdf"
+            doc = pymupdf.open()
+            rng = np.random.default_rng(42)
+            for idx in range(3):
+                arr = rng.integers(0, 255, size=(500, 500, 3), dtype=np.uint8)
+                im_path = root / f"noise_{idx}.png"
+                Image.fromarray(arr).save(im_path)
+                pg = doc.new_page(width=500, height=500)
+                pg.insert_image(pg.rect, filename=str(im_path))
+            doc.save(src_pdf)
+            doc.close()
+
+            # Render only page 0 via fallback (cleaned_image_filename=None)
+            pages_data = [{
+                "cleaned_image_filename": None,
+                "ocr_attempted": False,
+                "blocks": [],
+            }]
+            pdf_renderer._write_comic_pdf(src_pdf, out_pdf, pages_data, include_source=False)
+
+            with pymupdf.open(out_pdf) as out_doc:
+                self.assertEqual(out_doc.page_count, 1)
+                self.assertEqual(len(out_doc[0].get_images(full=True)), 1)
+            self.assertLess(out_pdf.stat().st_size, src_pdf.stat().st_size * 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

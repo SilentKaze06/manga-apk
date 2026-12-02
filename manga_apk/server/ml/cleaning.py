@@ -90,6 +90,7 @@ def _run_lama_aligned_crop(
     """
     Align crop to a multiple of 8 using reflection padding, run Manga-LaMa,
     and unpad back to the exact original crop dimensions.
+    Downscales oversized crops (>1024px) or OOM retries before falling back to TELEA.
     """
     if lama is None or crop_rgb is None or crop_mask_u8 is None:
         return None
@@ -97,21 +98,43 @@ def _run_lama_aligned_crop(
     if ch <= 0 or cw <= 0:
         return None
 
-    pad_h = (8 - ch % 8) % 8
-    pad_w = (8 - cw % 8) % 8
-    if pad_h > 0 or pad_w > 0:
-        in_rgb = cv2.copyMakeBorder(crop_rgb, 0, pad_h, 0, pad_w, cv2.BORDER_REFLECT_101)
-        in_mask = cv2.copyMakeBorder(crop_mask_u8, 0, pad_h, 0, pad_w, cv2.BORDER_CONSTANT, value=0)
-    else:
-        in_rgb = crop_rgb
-        in_mask = crop_mask_u8
-
-    in_mask_u8 = (in_mask > 0).astype(np.uint8) * 255
     lock = _shared_simple_lama_infer_lock or _fallback_lama_infer_lock
-    inp_pil = None
-    try:
+
+    def _invoke_lama_scaled(max_side: Optional[int]) -> Optional[np.ndarray]:
+        work_rgb, work_mask = crop_rgb, crop_mask_u8
+        wh, ww = ch, cw
+        if max_side is not None and max(ch, cw) > max_side:
+            scale = float(max_side) / float(max(ch, cw))
+            ww = max(8, int(round(cw * scale)))
+            wh = max(8, int(round(ch * scale)))
+            work_rgb = cv2.resize(crop_rgb, (ww, wh), interpolation=cv2.INTER_AREA)
+            work_mask = cv2.resize(crop_mask_u8, (ww, wh), interpolation=cv2.INTER_NEAREST)
+
+        pad_h = (8 - wh % 8) % 8
+        pad_w = (8 - ww % 8) % 8
+        if pad_h > 0 or pad_w > 0:
+            in_rgb = cv2.copyMakeBorder(work_rgb, 0, pad_h, 0, pad_w, cv2.BORDER_REFLECT_101)
+            in_mask = cv2.copyMakeBorder(work_mask, 0, pad_h, 0, pad_w, cv2.BORDER_CONSTANT, value=0)
+        else:
+            in_rgb = work_rgb
+            in_mask = work_mask
+
+        in_mask_u8 = (in_mask > 0).astype(np.uint8) * 255
         with lock:
             inp_pil = lama(Image.fromarray(in_rgb), Image.fromarray(in_mask_u8))
+        if inp_pil is None:
+            return None
+        out_rgb = np.array(inp_pil.convert("RGB"))
+        if out_rgb.shape[:2] != in_rgb.shape[:2]:
+            out_rgb = cv2.resize(out_rgb, (in_rgb.shape[1], in_rgb.shape[0]), interpolation=cv2.INTER_LANCZOS4)
+        out_rgb = out_rgb[:wh, :ww]
+        if (wh, ww) != (ch, cw):
+            out_rgb = cv2.resize(out_rgb, (cw, ch), interpolation=cv2.INTER_LANCZOS4)
+        return out_rgb
+
+    initial_max_side = 1024 if max(ch, cw) > 1024 else None
+    try:
+        return _invoke_lama_scaled(initial_max_side)
     except Exception as exc:
         err_str = str(exc).lower()
         is_oom = (
@@ -119,28 +142,19 @@ def _run_lama_aligned_crop(
             or "out of memory" in err_str
             or "cuda oom" in err_str
         )
-        if is_oom:
-            import gc
-            logger.warning("CUDA OOM in _run_lama_aligned_crop; running gc.collect() and empty_cache(), retrying once: %s", exc)
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            try:
-                with lock:
-                    inp_pil = lama(Image.fromarray(in_rgb), Image.fromarray(in_mask_u8))
-            except Exception as retry_exc:
-                logger.warning("Manga-LaMa crop inpainting retry failed after OOM: %s", retry_exc)
-                return None
-        else:
+        if not is_oom:
             raise
-
-    if inp_pil is None:
-        return None
-
-    out_rgb = np.array(inp_pil.convert("RGB"))
-    if out_rgb.shape[:2] != in_rgb.shape[:2]:
-        out_rgb = cv2.resize(out_rgb, (in_rgb.shape[1], in_rgb.shape[0]), interpolation=cv2.INTER_LANCZOS4)
-    return out_rgb[:ch, :cw]
+        import gc
+        logger.warning("CUDA OOM in _run_lama_aligned_crop; freeing cache and retrying: %s", exc)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        retry_side = 768 if max(ch, cw) > 768 else initial_max_side
+        try:
+            return _invoke_lama_scaled(retry_side)
+        except Exception as retry_exc:
+            logger.warning("Manga-LaMa crop inpainting retry failed after OOM: %s", retry_exc)
+            return None
 
 
 def _feather_composite(
@@ -178,10 +192,12 @@ def _is_uniform_ring(
     crop_rgb: np.ndarray,
     dilated_mask_u8: np.ndarray,
     ring_bounds: Tuple[int, int, int, int],
+    text_box_bounds: Optional[Tuple[int, int, int, int]] = None,
 ) -> Tuple[bool, Optional[np.ndarray]]:
     """
-    Sample the ring of pixels immediately outside `dilated_mask_u8` inside `ring_bounds`.
-    Returns (True, median_rgb) only when color variance is very low (near-uniform solid bubble).
+    Sample the ring of pixels outside `dilated_mask_u8` and in the outer bubble margin
+    between `ring_bounds` and `text_box_bounds`, trimming extreme ink-pixel outliers.
+    Returns (True, median_rgb) when color variance is low (near-uniform solid bubble).
     """
     ch, cw = crop_rgb.shape[:2]
     rx1, ry1, rx2, ry2 = ring_bounds
@@ -196,12 +212,34 @@ def _is_uniform_ring(
     k_ring = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
     ring_outer = cv2.dilate((dilated_mask_u8 > 0).astype(np.uint8), k_ring, iterations=1) > 0
     ring = ring_outer & (dilated_mask_u8 == 0) & bound_mask
+
+    if text_box_bounds is not None:
+        tx1, ty1, tx2, ty2 = text_box_bounds
+        tx1, ty1 = max(0, tx1), max(0, ty1)
+        tx2, ty2 = min(cw, tx2), min(ch, ty2)
+        if tx2 > tx1 and ty2 > ty1:
+            tb_mask = np.zeros((ch, cw), dtype=bool)
+            tb_mask[ty1:ty2, tx1:tx2] = True
+            outer_margin = bound_mask & (~tb_mask) & (dilated_mask_u8 == 0)
+            if int(np.sum(outer_margin)) >= 16:
+                ring = ring | outer_margin
+
     if int(np.sum(ring)) < 16:
         return False, None
 
     ring_rgb = crop_rgb[ring]
-    max_ch_std = float(np.max(np.std(ring_rgb.astype(np.float32), axis=0)))
     ring_gray = cv2.cvtColor(ring_rgb.reshape(-1, 1, 3), cv2.COLOR_RGB2GRAY).ravel()
+
+    # Exclude top/bottom 15% luminance quantiles so missed ink strokes never skew uniformity
+    if ring_gray.size >= 20:
+        q_lo, q_hi = np.percentile(ring_gray, [15.0, 85.0])
+        if q_hi >= q_lo:
+            keep = (ring_gray >= q_lo) & (ring_gray <= q_hi)
+            if int(np.sum(keep)) >= 12:
+                ring_rgb = ring_rgb[keep]
+                ring_gray = ring_gray[keep]
+
+    max_ch_std = float(np.max(np.std(ring_rgb.astype(np.float32), axis=0)))
     luma_std = float(np.std(ring_gray.astype(np.float32)))
 
     if max_ch_std < 10.0 and luma_std < 8.0:
@@ -260,8 +298,7 @@ def clean_block_with_mask(
                 return page_rgb, applied, "fast_solid_fill"
         return page_rgb, np.zeros((h, w), dtype=np.uint8), "empty_mask"
 
-    eff_dilate = max(int(dilate_px), min(14, int(round(max(w, h) / 400.0)) + 3))
-    eff_dilate = min(eff_dilate, max(4, (ty2 - ty1) // 3))
+    eff_dilate = max(int(dilate_px), min(14, int(round(min(tx2 - tx1, ty2 - ty1) * 0.04)) + 3))
     k_sz = max(3, int(eff_dilate) | 1)
     k_dil = cv2.getStructuringElement(cv2.MORPH_RECT, (k_sz, k_sz))
 
@@ -289,12 +326,15 @@ def clean_block_with_mask(
         min(cx2 - cx1, int(bb[2]) - cx1),
         min(cy2 - cy1, int(bb[3]) - cy1),
     )
+    tb_bounds = (tx1 - cx1, ty1 - cy1, tx2 - cx1, ty2 - cy1)
 
     out_page = page_rgb.copy()
     applied_mask = np.zeros((h, w), dtype=np.uint8)
 
     if is_text_bubble:
-        is_uniform, median_rgb = _is_uniform_ring(crop_rgb, crop_dilated, ring_bounds)
+        is_uniform, median_rgb = _is_uniform_ring(
+            crop_rgb, crop_dilated, ring_bounds, text_box_bounds=tb_bounds
+        )
         if is_uniform and median_rgb is not None:
             fill_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
             bubble_fill_mask = cv2.dilate(crop_dilated, fill_kernel, iterations=1)

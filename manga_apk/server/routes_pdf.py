@@ -490,6 +490,28 @@ def ocr_pdf_page(
     target_scale = PDF_OCR_DPI / 72.0
     pixel_limited_scale = (PDF_OCR_MAX_PIXELS / page_area) ** 0.5
     scale = min(target_scale, pixel_limited_scale)
+    if document_mode == "comic":
+        try:
+            imgs = page.get_images(full=True) or []
+        except Exception:
+            imgs = []
+        if imgs:
+            max_img_w = 0
+            max_img_h = 0
+            for img_info in imgs:
+                try:
+                    iw = int(img_info[2] or 0)
+                    ih = int(img_info[3] or 0)
+                    if iw * ih > max_img_w * max_img_h:
+                        max_img_w, max_img_h = iw, ih
+                except Exception:
+                    pass
+            if max_img_w > 0 and max_img_h > 0:
+                native_scale = max(
+                    max_img_w / max(1.0, float(rect.width)),
+                    max_img_h / max(1.0, float(rect.height)),
+                )
+                scale = min(scale, max(1.0, native_scale))
     if scale < 0.1:
         raise PdfJobError("PDF bet ölçami OCR uçun juda katta.")
     pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)

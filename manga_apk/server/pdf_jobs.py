@@ -470,8 +470,11 @@ def translate_pdf_file(
     def _is_stopped() -> bool:
         return stop_event.is_set()
 
-    # Container has 8 vCPUs dedicated; 4 concurrent workers provides the optimal 4x speedup
-    page_workers = max(1, min(int(os.environ.get("MANGA_PDF_PAGE_WORKERS", "4")), max(1, total_pages)))
+    # Limit comic mode to 1 GPU page worker by default so VRAM does not exhaust after page 4-5.
+    if document_mode == "comic":
+        page_workers = max(1, min(int(os.environ.get("MANGA_COMIC_PAGE_WORKERS", "1")), max(1, total_pages)))
+    else:
+        page_workers = max(1, min(int(os.environ.get("MANGA_PDF_PAGE_WORKERS", "4")), max(1, total_pages)))
 
     def _process_page_worker(page_index: int) -> dict:
         if _is_stopped():
@@ -548,130 +551,130 @@ def translate_pdf_file(
             except Exception as exc:
                 logger.debug("Failed closing thread_doc: %s", exc)
 
-        if document_mode == "comic":
-            norm_lang = str(page_source_lang or "").strip().lower()
-            if norm_lang in {"en", "eng", "english"}:
-                try:
-                    from text_translator import repair_english_word_spacing
-                except ImportError:
-                    repair_english_word_spacing = lambda t: t
-            else:
-                repair_english_word_spacing = lambda t: t
-
-            source_chunks = [
-                {"text": repair_english_word_spacing(block.get("text", "")), "is_heading": False, "block_id": block.get("block_id") or f"b_{b_idx+1}", **{
-                    key: block[key] for key in ("bbox", "overlay_bbox", "text_erase_bbox", "overlay_polygon", "confidence", "background", "cleaned", "category", "bubble_shape", "shape", "bubble_type", "bubble_id", "block_id", "translated") if key in block
-                }}
-                for b_idx, block in enumerate(blocks) if isinstance(block, dict) and block.get("text", "").strip()
-            ]
-        else:
-            source_chunks = _split_page_blocks(blocks)
-
-        batch_translations = None
-        legacy_translation_key = None
-        from text_translator import translate_text as _default_translate_text
-        is_default_tx = (translate_text is _default_translate_text or getattr(translate_text, "__name__", "") == "translate_text")
-        missing_indices = []
-        for idx, source_chunk in enumerate(source_chunks):
-            bid = str(source_chunk.get("block_id") or f"b_{idx+1}")
-            trans_val = None
-            if isinstance(batch_translations, dict):
-                trans_val = batch_translations.get(bid) or batch_translations.get(f"[{bid}]")
-            elif isinstance(batch_translations, list) and idx < len(batch_translations) and batch_translations[idx]:
-                trans_val = batch_translations[idx]
-            elif is_default_tx and isinstance(source_chunk.get("translated"), str) and source_chunk["translated"].strip():
-                trans_val = source_chunk["translated"].strip()
-            if not trans_val:
-                missing_indices.append(idx)
-
-        if is_default_tx and missing_indices and len(missing_indices) > 1:
-            try:
-                from text_translator import translate_batch
-                batch_res = translate_batch(
-                    [source_chunks[i]["text"] for i in missing_indices],
-                    target_lang,
-                    page_source_lang,
-                    cancel_event=stop_event,
-                    document_mode=document_mode,
-                )
-                if batch_translations is None:
-                    batch_translations = {}
-                elif isinstance(batch_translations, list):
-                    batch_translations = {
-                        str(source_chunks[i].get("block_id") or f"b_{i+1}"): batch_translations[i]
-                        for i in range(len(batch_translations)) if batch_translations[i]
-                    }
-                if isinstance(batch_translations, dict):
-                    for i_pos, idx in enumerate(missing_indices):
-                        if i_pos < len(batch_res) and batch_res[i_pos]:
-                            bid = str(source_chunks[idx].get("block_id") or f"b_{idx+1}")
-                            batch_translations[bid] = batch_res[i_pos]
-            except InterruptedError:
-                raise
-            except Exception as b_exc:
-                logger.debug("PDF translate_batch optimization error: %s", b_exc)
-
-        for idx, source_chunk in enumerate(source_chunks):
-            if _is_stopped():
-                raise InterruptedError("Vazifa foydalanuvçi tomonidan töxtatildi.")
-            translated = None
-            bid = str(source_chunk.get("block_id") or f"b_{idx+1}")
-            if isinstance(batch_translations, dict):
-                translated = batch_translations.get(bid) or batch_translations.get(f"[{bid}]")
-            elif isinstance(batch_translations, list) and idx < len(batch_translations) and batch_translations[idx]:
-                translated = batch_translations[idx]
-            elif is_default_tx and isinstance(source_chunk.get("translated"), str) and source_chunk["translated"].strip():
-                translated = source_chunk["translated"].strip()
-            if not translated:
-                try:
-                    sig_params = inspect.signature(translate_text).parameters
-                except (TypeError, ValueError):
-                    sig_params = {}
-                kwargs = {}
-                if "cancel_event" in sig_params:
-                    kwargs["cancel_event"] = stop_event
-                if "document_mode" in sig_params:
-                    kwargs["document_mode"] = document_mode
-                translated = translate_text(source_chunk["text"], target_lang, page_source_lang, **kwargs)
-            if _is_stopped():
-                raise InterruptedError("Vazifa foydalanuvçi tomonidan töxtatildi.")
-            if not translated:
-                raise PdfJobError(
-                    f"{page_index + 1}-bet tarjima bölmadi. Vazifani davom ettirsangiz, şu bet qayta işlanadi."
-                )
-            translated_block = {
-                "original": source_chunk["text"],
-                "translated": translated,
-                "is_heading": source_chunk["is_heading"],
-                "block_id": bid,
-            }
-            for chunk_key in ("bbox", "overlay_bbox", "text_erase_bbox", "overlay_polygon", "confidence", "background", "cleaned", "category", "bubble_shape", "shape", "bubble_type", "bubble_id", "block_id"):
-                if chunk_key in source_chunk:
-                    translated_block[chunk_key] = source_chunk[chunk_key]
-            page_result["blocks"].append(translated_block)
-
-        with cache_lock:
-            cached_pages[key] = page_result
-            _atomic_json_write(page_cache_path, cached_pages)
-            actual_completed = sum(1 for i in range(total_pages) if str(i) in cached_pages)
-            nonlocal completed_pages
-            if actual_completed > completed_pages:
-                completed_pages = actual_completed
-            cur_completed = completed_pages
-            if cur_completed > 0 and cur_completed % 10 == 0:
-                _commit_data_volume_if_modal(page_cache_path)
-        progress_callback(cur_completed, total_pages)
-
-        # After each page finishes, clean up unreferenced memory and CUDA cache
-        gc.collect()
         try:
-            import torch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
+            if document_mode == "comic":
+                norm_lang = str(page_source_lang or "").strip().lower()
+                if norm_lang in {"en", "eng", "english"}:
+                    try:
+                        from text_translator import repair_english_word_spacing
+                    except ImportError:
+                        repair_english_word_spacing = lambda t: t
+                else:
+                    repair_english_word_spacing = lambda t: t
 
-        return page_result
+                source_chunks = [
+                    {"text": repair_english_word_spacing(block.get("text", "")), "is_heading": False, "block_id": block.get("block_id") or f"b_{b_idx+1}", **{
+                        key: block[key] for key in ("bbox", "overlay_bbox", "text_erase_bbox", "overlay_polygon", "confidence", "background", "cleaned", "category", "bubble_shape", "shape", "bubble_type", "bubble_id", "block_id", "translated") if key in block
+                    }}
+                    for b_idx, block in enumerate(blocks) if isinstance(block, dict) and block.get("text", "").strip()
+                ]
+            else:
+                source_chunks = _split_page_blocks(blocks)
+
+            batch_translations = None
+            legacy_translation_key = None
+            from text_translator import translate_text as _default_translate_text
+            is_default_tx = (translate_text is _default_translate_text or getattr(translate_text, "__name__", "") == "translate_text")
+            missing_indices = []
+            for idx, source_chunk in enumerate(source_chunks):
+                bid = str(source_chunk.get("block_id") or f"b_{idx+1}")
+                trans_val = None
+                if isinstance(batch_translations, dict):
+                    trans_val = batch_translations.get(bid) or batch_translations.get(f"[{bid}]")
+                elif isinstance(batch_translations, list) and idx < len(batch_translations) and batch_translations[idx]:
+                    trans_val = batch_translations[idx]
+                elif is_default_tx and isinstance(source_chunk.get("translated"), str) and source_chunk["translated"].strip():
+                    trans_val = source_chunk["translated"].strip()
+                if not trans_val:
+                    missing_indices.append(idx)
+
+            if is_default_tx and missing_indices and len(missing_indices) > 1:
+                try:
+                    from text_translator import translate_batch
+                    batch_res = translate_batch(
+                        [source_chunks[i]["text"] for i in missing_indices],
+                        target_lang,
+                        page_source_lang,
+                        cancel_event=stop_event,
+                        document_mode=document_mode,
+                    )
+                    if batch_translations is None:
+                        batch_translations = {}
+                    elif isinstance(batch_translations, list):
+                        batch_translations = {
+                            str(source_chunks[i].get("block_id") or f"b_{i+1}"): batch_translations[i]
+                            for i in range(len(batch_translations)) if batch_translations[i]
+                        }
+                    if isinstance(batch_translations, dict):
+                        for i_pos, idx in enumerate(missing_indices):
+                            if i_pos < len(batch_res) and batch_res[i_pos]:
+                                bid = str(source_chunks[idx].get("block_id") or f"b_{idx+1}")
+                                batch_translations[bid] = batch_res[i_pos]
+                except InterruptedError:
+                    raise
+                except Exception as b_exc:
+                    logger.debug("PDF translate_batch optimization error: %s", b_exc)
+
+            for idx, source_chunk in enumerate(source_chunks):
+                if _is_stopped():
+                    raise InterruptedError("Vazifa foydalanuvçi tomonidan töxtatildi.")
+                translated = None
+                bid = str(source_chunk.get("block_id") or f"b_{idx+1}")
+                if isinstance(batch_translations, dict):
+                    translated = batch_translations.get(bid) or batch_translations.get(f"[{bid}]")
+                elif isinstance(batch_translations, list) and idx < len(batch_translations) and batch_translations[idx]:
+                    translated = batch_translations[idx]
+                elif is_default_tx and isinstance(source_chunk.get("translated"), str) and source_chunk["translated"].strip():
+                    translated = source_chunk["translated"].strip()
+                if not translated:
+                    try:
+                        sig_params = inspect.signature(translate_text).parameters
+                    except (TypeError, ValueError):
+                        sig_params = {}
+                    kwargs = {}
+                    if "cancel_event" in sig_params:
+                        kwargs["cancel_event"] = stop_event
+                    if "document_mode" in sig_params:
+                        kwargs["document_mode"] = document_mode
+                    translated = translate_text(source_chunk["text"], target_lang, page_source_lang, **kwargs)
+                if _is_stopped():
+                    raise InterruptedError("Vazifa foydalanuvçi tomonidan töxtatildi.")
+                if not translated:
+                    raise PdfJobError(
+                        f"{page_index + 1}-bet tarjima bölmadi. Vazifani davom ettirsangiz, şu bet qayta işlanadi."
+                    )
+                translated_block = {
+                    "original": source_chunk["text"],
+                    "translated": translated,
+                    "is_heading": source_chunk["is_heading"],
+                    "block_id": bid,
+                }
+                for chunk_key in ("bbox", "overlay_bbox", "text_erase_bbox", "overlay_polygon", "confidence", "background", "cleaned", "category", "bubble_shape", "shape", "bubble_type", "bubble_id", "block_id"):
+                    if chunk_key in source_chunk:
+                        translated_block[chunk_key] = source_chunk[chunk_key]
+                page_result["blocks"].append(translated_block)
+
+            with cache_lock:
+                cached_pages[key] = page_result
+                _atomic_json_write(page_cache_path, cached_pages)
+                actual_completed = sum(1 for i in range(total_pages) if str(i) in cached_pages)
+                nonlocal completed_pages
+                if actual_completed > completed_pages:
+                    completed_pages = actual_completed
+                cur_completed = completed_pages
+                if cur_completed > 0 and cur_completed % 10 == 0:
+                    _commit_data_volume_if_modal(page_cache_path)
+            progress_callback(cur_completed, total_pages)
+            return page_result
+        finally:
+            # Always release temporary numpy/PIL/CUDA allocations after each page
+            gc.collect()
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     pages_to_process = [i for i in range(total_pages) if str(i) not in cached_pages]
     if pages_to_process:

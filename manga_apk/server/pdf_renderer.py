@@ -800,7 +800,7 @@ def _write_comic_pdf(
 
                     composited_img = render_translated_dialogues(cleaned_image, dialogues)
                     comp_buffer = io.BytesIO()
-                    composited_img.save(comp_buffer, format="JPEG", quality=92)
+                    composited_img.save(comp_buffer, format="JPEG", quality=84, optimize=True, progressive=True)
                     comp_bytes = comp_buffer.getvalue()
 
                     new_page = translated.new_page(width=src_page.rect.width, height=src_page.rect.height)
@@ -846,8 +846,34 @@ def _write_comic_pdf(
             # Strict 2-Pass Fallback (when cleaned_path is missing or render_translated_dialogues is unavailable)
             else:
                 from PIL import Image
-                translated.insert_pdf(source, from_page=page_index, to_page=page_index)
-                page = translated[-1]
+                render_scale = 1.0
+                try:
+                    imgs = src_page.get_images(full=True) or []
+                except Exception:
+                    imgs = []
+                if imgs:
+                    max_iw, max_ih = 0, 0
+                    for img_info in imgs:
+                        try:
+                            iw = int(img_info[2] or 0)
+                            ih = int(img_info[3] or 0)
+                            if iw * ih > max_iw * max_ih:
+                                max_iw, max_ih = iw, ih
+                        except Exception:
+                            pass
+                    if max_iw > 0 and max_ih > 0 and src_page.rect.width > 0 and src_page.rect.height > 0:
+                        render_scale = max(
+                            1.0,
+                            min(2.5, max(max_iw / src_page.rect.width, max_ih / src_page.rect.height)),
+                        )
+                page_area = max(1.0, float(src_page.rect.width * src_page.rect.height))
+                render_scale = max(0.25, min(render_scale, (16_777_216 / page_area) ** 0.5))
+                src_pix = src_page.get_pixmap(matrix=pymupdf.Matrix(render_scale, render_scale), alpha=False)
+                with Image.frombytes("RGB", [src_pix.width, src_pix.height], src_pix.samples) as src_pil:
+                    fb_buf = io.BytesIO()
+                    src_pil.save(fb_buf, format="JPEG", quality=84, optimize=True, progressive=True)
+                page = translated.new_page(width=src_page.rect.width, height=src_page.rect.height)
+                page.insert_image(page.rect, stream=fb_buf.getvalue())
                 cleaned_image = None
                 if cleaned_path and cleaned_path.exists():
                     try:
