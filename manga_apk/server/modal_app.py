@@ -243,9 +243,10 @@ image = (
     volumes={"/data": volume},
     timeout=1800,
     scaledown_window=600,
-    max_containers=int(os.environ.get("MODAL_MAX_CONTAINERS", "2")),
+    max_containers=1,
     secrets=[modal.Secret.from_name("manga-translator-secrets")],
 )
+@modal.concurrent(max_inputs=64)
 @modal.asgi_app()
 def fastapi_app():
     # Enable FP16/TF32 for comic-text-detector, Qwen3.5-9B, SimpleLama, and segmentation models when CUDA is available
